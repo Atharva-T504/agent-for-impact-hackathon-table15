@@ -24,6 +24,42 @@ from google.cloud import bigquery
 DATASET = os.environ.get("A4I_DATASET", "a4i_health")
 LOCATION = os.environ.get("A4I_BQ_LOCATION", "US")
 
+_KNOWN_LIMITATIONS_AND_EXCLUSIONS: dict[str, str] = {
+    "bus_transit_travel_time": (
+        "No license-clean federal dataset of bus/transit travel time to healthcare exists "
+        "(the national transit-accessibility dataset is CC BY-NC and excluded). We report "
+        "measured straight-line ST_DISTANCE (km) plus federal HPSA_SCORE (which folds in a "
+        "travel-time term where designated)."
+    ),
+    "free_and_county_clinics": (
+        "Facility layers include federal CMS-certified and HRSA-funded sites only; no national "
+        "list of free, charitable, or county clinics exists. Every distance is therefore an "
+        "upper bound—the real nearest option may be closer."
+    ),
+    "pharmacies": (
+        "Excluded: no federal pharmacy file provides locations without individual-level PII "
+        "(CMS pharmacy file has NPIs without addresses; NPPES contains practitioner names and "
+        "often home addresses)."
+    ),
+    "other_mobile_clinics": (
+        "Excluded: no open-licensed bulk national registry of mobile clinic routes exists "
+        "(scraping proprietary registries is prohibited). Local outreach coordination is required."
+    ),
+    "asthma_and_disease_counts": (
+        "CDC PLACES values (pct_asthma, pct_diabetes, pct_copd, pct_high_bp, pct_uninsured_18_64) "
+        "are modeled small-area prevalence estimates (%), NOT measured patient counts."
+    ),
+    "neighborhood_covid_or_flu": (
+        "NSSP disease_weekly is computed at the multi-county Health Service Area (HSA) level and "
+        "written onto each county FIPS. Never claim COVID, flu, or RSV is rising in a specific "
+        "neighborhood or tract."
+    ),
+    "individual_patients": (
+        "Place-based (census tract >= 250 residents) only. Individual/patient-level data is "
+        "strictly prohibited—never identify, triage, or advise individuals."
+    ),
+}
+
 _BQ_CLIENT: bigquery.Client | None = None
 
 
@@ -249,9 +285,10 @@ def propose_clinic_schedule(
             "spatial_resolutions_used": {
                 "burden_and_mobility": "Census tract (~4,000 residents) — CDC PLACES 2025 (modeled prevalence) & CDC SVI 2022 Themes 1/2/4 (ACS 5-year estimates).",
                 "facility_distance": "Measured straight-line ST_DISTANCE (upper bound; federal CMS/HRSA facilities only; excludes non-federal free/county clinics & pharmacies).",
-                "excluded_from_ranking": "PM2.5 (`exposure_tracts`, 12 km grid) and NSSP (`disease_weekly`, 4-county HSA) are deliberately excluded from tract ranking due to coarse spatial resolution.",
+                "excluded_from_ranking": "PM2.5 (`exposure_tracts`, 12 km grid) and NSSP (`disease_weekly`, multi-county HSA) are deliberately excluded from tract ranking due to coarse spatial resolution.",
             },
         },
+        "known_limitations_and_exclusions": _KNOWN_LIMITATIONS_AND_EXCLUSIONS,
     }
 
 
@@ -432,6 +469,7 @@ def get_county_scale_guardrails() -> dict[str, Any]:
     if df.empty:
         return {"error": "county_context_guardrails table is empty; run scripts/build_data_lane.py first."}
     row = {k: _clean_val(v) for k, v in df.iloc[0].to_dict().items()}
+    row["known_limitations_and_exclusions"] = _KNOWN_LIMITATIONS_AND_EXCLUSIONS
     return row
 
 
