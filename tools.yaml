@@ -1,0 +1,96 @@
+# MCP Toolbox for Databases configuration aligned with Data Lane Handoff (data/DATA_LANE_HANDOFF.md)
+# Run locally or as sidecar:
+#   toolbox --tools-file tools.yaml --port 5000
+sources:
+  a4i_bigquery:
+    kind: bigquery
+    project: ${GOOGLE_CLOUD_PROJECT:qwiklabs-gcp-00-93e8f826303d}
+
+tools:
+  get_planner_siting_tracts:
+    kind: bigquery-sql
+    source: a4i_bigquery
+    description: >
+      Planner-safe tract view (`a4i_health.v_planner_siting`) with ZERO race/ethnicity columns.
+      Includes van_need_score, pct_uninsured_18_64, pct_missed_checkup, pct_no_vehicle,
+      pct_lack_transport, km_to_safety_net, km_to_safety_net_statewide, border_clinic_closer_flag,
+      hpsa_score, multilingual_outreach_flag, and offline_flyer_priority_flag.
+    parameters:
+      - name: limit_n
+        type: integer
+        description: Maximum number of top-ranked tracts to return (default 50).
+    statement: |
+      SELECT
+        van_need_rank,
+        geo_id,
+        tract_name,
+        total_pop,
+        van_need_score,
+        naive_van_need_score,
+        unmet_care_score,
+        access_gap_score,
+        mobility_barrier_score,
+        pct_uninsured_18_64,
+        pct_missed_checkup,
+        pct_no_vehicle,
+        pct_lack_transport,
+        km_to_any_care,
+        km_to_safety_net,
+        km_to_safety_net_statewide,
+        extra_km_if_uninsured,
+        border_clinic_closer_flag,
+        nearest_statewide_safety_net_name,
+        nearest_statewide_safety_net_city,
+        multilingual_outreach_flag,
+        offline_flyer_priority_flag,
+        latitude,
+        longitude
+      FROM `a4i_health.v_planner_siting`
+      ORDER BY van_need_rank ASC
+      LIMIT @limit_n
+
+  get_county_context_guardrails:
+    kind: bigquery-sql
+    source: a4i_bigquery
+    description: >
+      Scale-locked 1-row county summary (`a4i_health.v_county_context`) covering live
+      shortage_areas vs shortage_facilities, 12 km PM2.5 grid guardrail, and regional NSSP HSA trend guardrail.
+    statement: |
+      SELECT *
+      FROM `a4i_health.v_county_context`
+
+  get_care_sites:
+    kind: bigquery-sql
+    source: a4i_bigquery
+    description: >
+      Fetch federally recognized care sites statewide (`a4i_health.care_sites_state`) with
+      TOT_OPER_HR_PER_WEEK and coordinates for referral and border checks.
+    statement: |
+      SELECT
+        site_kind,
+        latitude,
+        longitude,
+        TOT_OPER_HR_PER_WEEK,
+        county_geo_id
+      FROM `a4i_health.care_sites_state`
+      WHERE latitude IS NOT NULL AND longitude IS NOT NULL
+
+  get_audit_demographics:
+    kind: bigquery-sql
+    source: a4i_bigquery
+    description: >
+      ISOLATED EQUITY AUDITOR ONLY (`a4i_health.audit_demographics`): CDC/ATSDR SVI 2022 Theme 3
+      racial/ethnic tract estimates (-999 nulled). NEVER expose to Planner Agent.
+    statement: |
+      SELECT
+        p.geo_id,
+        p.tract_name,
+        p.total_pop,
+        a.pct_minority,
+        a.pct_black_non_hisp,
+        a.pct_hispanic,
+        a.pct_asian_non_hisp,
+        p.pct_limited_english
+      FROM `a4i_health.planner_siting_tracts` p
+      JOIN `a4i_health.audit_demographics` a USING (geo_id)
+      WHERE p.total_pop > 0
