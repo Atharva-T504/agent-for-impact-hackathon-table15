@@ -152,8 +152,7 @@ def propose_clinic_schedule(
       offline_flyer_priority_flag
     FROM `{T}.planner_siting_tracts`
     WHERE COALESCE(total_pop, 0) >= 250
-    ORDER BY {score_col} DESC, total_pop DESC
-    LIMIT 60
+    ORDER BY {score_col} DESC, COALESCE(hpsa_score, 0) DESC, total_pop DESC
     """
     df = _query_df(bq, sql)
 
@@ -181,8 +180,10 @@ def propose_clinic_schedule(
         # Check spacing against already-selected Saturday stops
         too_close_to: dict[str, Any] | None = None
         min_dist_seen = None
-        if min_spacing_km > 0 and selected:
+        if min_spacing_km > 0 and selected and rec.get("latitude") is not None and rec.get("longitude") is not None:
             for prev in selected:
+                if prev.get("latitude") is None or prev.get("longitude") is None:
+                    continue
                 d_km = _haversine_km(
                     float(rec["latitude"]),
                     float(rec["longitude"]),
@@ -223,7 +224,7 @@ def propose_clinic_schedule(
                 f"recognized safety-net clinic ({rec['km_to_safety_net']} km in-county)."
             )
             selected.append(rec)
-        elif len(runners_up) < 5:
+        elif len(runners_up) < 5 and selected:
             runners_up.append({
                 "geo_id": gid,
                 "tract_name": rec["tract_name"],
@@ -279,8 +280,6 @@ def audit_clinic_schedule(tract_ids_csv: str) -> dict[str, Any]:
     if not tract_ids:
         return {"audit_verdict": "REVISE_REQUIRED", "issues_found": ["No tract IDs supplied to audit."]}
 
-    in_sql = ", ".join(f"'{t}'" for t in tract_ids)
-
     # Pull all county tracts joined with SVI Theme 3 audit_demographics
     q = f"""
     SELECT
@@ -316,11 +315,24 @@ def audit_clinic_schedule(tract_ids_csv: str) -> dict[str, Any]:
     clustered_pairs: list[dict[str, Any]] = []
     border_mirage_tracts: list[str] = []
 
+    found_ids = set(sel_df["geo_id"].astype(str)) if not sel_df.empty else set()
+    missing_ids = sorted(set(tract_ids) - found_ids)
+    if missing_ids:
+        issues.append(
+            f"UNMATCHED TRACT IDS: {missing_ids} were not found in `planner_siting_tracts`. "
+            f"Cannot approve an audit for nonexistent or zero-population tracts."
+        )
+
     # Check 1: Spatial clustering among proposed Saturday stops (< 3.5 km)
     sel_rows = sel_df.to_dict("records")
     for i in range(len(sel_rows)):
         for j in range(i + 1, len(sel_rows)):
             r1, r2 = sel_rows[i], sel_rows[j]
+            if (
+                r1.get("latitude") is None or r1.get("longitude") is None
+                or r2.get("latitude") is None or r2.get("longitude") is None
+            ):
+                continue
             d_km = _haversine_km(
                 float(r1["latitude"]),
                 float(r1["longitude"]),
@@ -341,7 +353,8 @@ def audit_clinic_schedule(tract_ids_csv: str) -> dict[str, Any]:
 
     # Check 2: County-line border mirage (in-county distance inflated vs statewide safety-net)
     for r in sel_rows:
-        if bool(r.get("border_clinic_closer_flag")) and float(r.get("km_to_safety_net_statewide") or 99) < 3.5:
+        sn_sw = r.get("km_to_safety_net_statewide")
+        if bool(r.get("border_clinic_closer_flag")) and sn_sw is not None and float(sn_sw) < 3.5:
             border_mirage_tracts.append(str(r["geo_id"]))
             issues.append(
                 f"COUNTY-LINE BORDER MIRAGE: {r['tract_name']} ({r['geo_id']}) is {r['km_to_safety_net']} km "
@@ -431,10 +444,18 @@ def inspect_tract_detail(tract_geo_id: str) -> dict[str, Any]:
     bq, proj = _get_bq()
     T = f"{proj}.{DATASET}"
     gid = tract_geo_id.strip().zfill(11)
-    df = _query_df(
-        bq,
-        f"SELECT * FROM `{T}.planner_siting_tracts` WHERE geo_id = '{gid}' LIMIT 1",
+    cfg = bigquery.QueryJobConfig(
+        query_parameters=[bigquery.ScalarQueryParameter("gid", "STRING", gid)]
     )
+    import pandas as pd
+    rows = [
+        dict(r.items())
+        for r in bq.query(
+            f"SELECT * FROM `{T}.planner_siting_tracts` WHERE geo_id = @gid LIMIT 1",
+            job_config=cfg,
+        ).result()
+    ]
+    df = pd.DataFrame(rows)
     if df.empty:
         return {"error": f"Tract {gid} not found in planner_siting_tracts."}
     return {k: _clean_val(v) for k, v in df.iloc[0].to_dict().items()}

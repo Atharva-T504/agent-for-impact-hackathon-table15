@@ -8,7 +8,7 @@
 
 | Table / View | Who Uses It | What It Contains |
 |---|---|---|
-| `a4i_health.planner_siting_tracts` (`v_planner_siting`) | **Planner Agent, Communicator, BigQuery MCP, Frontend** | **0 race/ethnicity columns** (enforced by firewall check). Combines CDC PLACES 2025, SVI Themes 1/2/4, in-county & statewide safety-net distances, clinic hours (`TOT_OPER_HR_PER_WEEK`), federal `hpsa_score` (aggregated `MAX(HPSA_SCORE)` by 11-char tract, `0` when `NULL`, never `UNION`ed with `shortage_facilities`), `multilingual_outreach_flag`, and `van_need_score` (0–100) |
+| `a4i_health.planner_siting_tracts` (`v_planner_siting`) | **Planner Agent, Communicator, BigQuery MCP, Frontend** | **0 race/ethnicity columns** (enforced by firewall check). Combines CDC PLACES 2025, SVI Themes 1/2/4, in-county & statewide safety-net distances, clinic hours (`TOT_OPER_HR_PER_WEEK`), federal `hpsa_score` (aggregated `MAX(HPSA_SCORE)` by tract; `hpsa_score` stays `NULL` when undesignated while `hpsa_score_norm` uses `0.0`, never `UNION`ed with `shortage_facilities`), `multilingual_outreach_flag`, and `van_need_score` (0–100) |
 | `a4i_health.audit_demographics` | **Equity Auditor Agent ONLY** (`audit_clinic_schedule`) | CDC/ATSDR SVI 2022 Theme 3 racial/ethnic tract estimates (`1,331` tracts, `30` `-999` sentinels nulled). **Never** expose to Planner |
 | `a4i_health.county_context_guardrails` (`v_county_context`) | **All Agents, BigQuery MCP, Frontend** | Scale-locked 1-row summary for Cook County: 498 live `shortage_areas` vs 32 `shortage_facilities`, 12 km PM2.5 grid guardrail, and regional NSSP respiratory ED trend guardrail |
 
