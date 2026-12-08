@@ -20,7 +20,8 @@ What this script builds on top of the 8 base tables from c5_01_load_explore.ipyn
        - Explicit spatial resolution & provenance tags on every row
   3. `a4i_health.county_context_guardrails` + view `a4i_health.v_county_context`
      Scale-locked summary of 4-county HSA respiratory ED trends (`disease_weekly`),
-     12 km grid PM2.5 (`exposure_tracts`), and HPSA withdrawal findings (`shortage_areas`).
+     12 km grid PM2.5 (`exposure_tracts`), HPSA withdrawal findings (`shortage_areas`),
+     and the 7-item exclusions/limitations guardrail.
   4. Runs Data Lane validation checks and prints a live summary + sample Equity Audit.
 
 Usage in Cloud Shell (from repo root):
@@ -313,6 +314,8 @@ def build_planner_siting_table(bq: bigquery.Client, project: str, dataset: str) 
       FROM tracts t
       CROSS JOIN `{T}.care_sites` s
       WHERE s.site_kind IN ('FQHC', 'Health Center site')
+        AND s.longitude IS NOT NULL
+        AND s.latitude IS NOT NULL
       GROUP BY t.geo_id
     ),
     statewide_sn AS (
@@ -331,6 +334,8 @@ def build_planner_siting_table(bq: bigquery.Client, project: str, dataset: str) 
       FROM tracts t
       CROSS JOIN `{T}.care_sites_state` s
       WHERE s.site_kind IN ('FQHC', 'Health Center site')
+        AND s.longitude IS NOT NULL
+        AND s.latitude IS NOT NULL
       GROUP BY t.geo_id
     ),
     supply_5km AS (
@@ -342,6 +347,8 @@ def build_planner_siting_table(bq: bigquery.Client, project: str, dataset: str) 
       FROM tracts t
       LEFT JOIN `{T}.care_sites_state` s
         ON s.site_kind IN ('FQHC', 'Health Center site')
+       AND s.longitude IS NOT NULL
+       AND s.latitude IS NOT NULL
        AND ST_DISTANCE(t.pt, ST_GEOGPOINT(s.longitude, s.latitude)) <= 5000
       GROUP BY t.geo_id
     ),
@@ -361,18 +368,19 @@ def build_planner_siting_table(bq: bigquery.Client, project: str, dataset: str) 
     ),
     hpsa_tract AS (
       -- Aggregate before joining so tracts in >1 HPSA designation never duplicate rows.
-      -- Keep only 11-char tract-level GEO_IDs; never UNION with shortage_facilities.
+      -- Allow 10- or 11-char tract GEO_IDs (7 states with FIPS < 10 strip the leading zero);
+      -- exclude 4-5 char county rows and never UNION with shortage_facilities.
       SELECT
         LPAD(TRIM(CAST(GEO_ID AS STRING)), 11, '0') AS geo_id,
         MAX(HPSA_SCORE) AS hpsa_score
       FROM `{T}.shortage_areas`
-      WHERE geo_id_len = 11 AND HPSA_SCORE IS NOT NULL
+      WHERE geo_id_len IN (10, 11) AND HPSA_SCORE IS NOT NULL
       GROUP BY 1
     ),
     hpsa_county_flag AS (
       SELECT COUNT(*) > 0 AS has_live_hpsa
       FROM `{T}.shortage_areas`
-      WHERE geo_id_len = 11 AND HPSA_SCORE IS NOT NULL
+      WHERE geo_id_len IN (10, 11) AND HPSA_SCORE IS NOT NULL
     ),
     joined AS (
       SELECT
@@ -523,7 +531,7 @@ def build_county_context_table(bq: bigquery.Client, project: str, dataset: str, 
     sql = f"""
     CREATE OR REPLACE TABLE `{T}.county_context_guardrails`
     OPTIONS(
-      description="Scale-locked county/regional context for respiratory trends (HSA resolution), PM2.5 air quality (12 km grid resolution), and HRSA shortage status."
+      description="Scale-locked county/regional context for respiratory trends (HSA resolution), PM2.5 air quality (12 km grid resolution), HRSA shortage status, and data exclusions."
     ) AS
     WITH air_quantiles AS (
       SELECT
@@ -637,7 +645,8 @@ def build_county_context_table(bq: bigquery.Client, project: str, dataset: str, 
         '12 KM EPA MODELING GRID wearing 11-digit tract IDs (p90/p10 ratio = ',
         CAST(air.pm25_p90_p10_ratio AS STRING),
         'x). Valid ONLY for county-level context and seasonal bad-air day preparedness; NEVER use to rank tracts.'
-      ) AS air_resolution_guardrail
+      ) AS air_resolution_guardrail,
+      'EXCLUSIONS & LIMITATIONS (7): (1) No license-clean federal bus/transit travel-time dataset—distances are straight-line ST_DISTANCE plus HPSA_SCORE where designated; (2) Federal CMS/HRSA facilities only (excludes free, charitable, and county clinics—distances are upper bounds); (3) Pharmacies excluded (no PII-free federal location file; NPPES contains practitioner PII); (4) No open-licensed national mobile clinic registry; (5) CDC PLACES values are modeled small-area estimates, not patient counts; (6) NSSP respiratory trends are multi-county HSA-level, never tract-level; (7) Place-based (>=250 pop) only—no individual patient data, triage, or medical advice.' AS data_exclusions_guardrail
     FROM air
     CROSS JOIN resp_latest rl
     CROSS JOIN resp_counts rc
