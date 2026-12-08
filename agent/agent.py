@@ -78,7 +78,15 @@ def build_adk_root_agent():
     """Construct the 8-agent ADK system with Workflow wrapped as a tool on Coordinator."""
     from google.adk import Event, Workflow
     from google.adk.agents import Context, LlmAgent
-    from google.adk.workflow import START, node
+    from google.adk.workflow import JoinNode, RetryConfig, START, node
+    from google.genai import types
+
+    low_thinking_cfg = types.GenerateContentConfig(
+        thinking_config=types.ThinkingConfig(thinking_level="LOW")
+    )
+    med_thinking_cfg = types.GenerateContentConfig(
+        thinking_config=types.ThinkingConfig(thinking_level="MEDIUM")
+    )
 
     # Ensure Vertex AI global endpoint stays active if a caller reset GOOGLE_CLOUD_LOCATION
     if any(m.startswith(("gemini-4", "gemini-3")) for m in AGENT_MODEL_MAP.values()):
@@ -116,6 +124,7 @@ def build_adk_root_agent():
     burden_agent = LlmAgent(
         name="burden_agent",
         model=FAST_MODEL,
+        generate_content_config=low_thinking_cfg,
         instruction=(
             "You are the Census-Tract Burden & Mobility Gatherer for Cook County, IL (FIPS `17031`).\n"
             "1. Call `gather_tract_evidence` with `county_fips='17031'`.\n"
@@ -135,6 +144,7 @@ def build_adk_root_agent():
     access_agent = LlmAgent(
         name="access_agent",
         model=FAST_MODEL,
+        generate_content_config=low_thinking_cfg,
         instruction=(
             "You are the Safety-Net Supply & Shortage Gatherer for Cook County, IL (FIPS `17031`).\n"
             "1. Call `gather_supply_evidence` with `county_fips='17031'`.\n"
@@ -153,6 +163,7 @@ def build_adk_root_agent():
     trend_agent = LlmAgent(
         name="trend_agent",
         model=FAST_MODEL,
+        generate_content_config=low_thinking_cfg,
         instruction=(
             "You are the Regional Surveillance & Environmental Context Gatherer for Cook County, IL (`17031`).\n"
             "1. Call `trend_summary` with `county_fips='17031'` (and `get_county_scale_guardrails` if available).\n"
@@ -172,6 +183,7 @@ def build_adk_root_agent():
     planner_agent = LlmAgent(
         name="planner_agent",
         model=BALANCED_MODEL,
+        generate_content_config=low_thinking_cfg,
         instruction=(
             "You are the Epidemiological Van Planner for Maria in Cook County, IL (`17031`).\n"
             "Using evidence in `{burden?}`, `{access?}`, `{trend?}`, and Maria's approved `{field_inputs?}`, "
@@ -198,6 +210,7 @@ def build_adk_root_agent():
     communicator_agent = LlmAgent(
         name="communicator_agent",
         model=BALANCED_MODEL,
+        generate_content_config=low_thinking_cfg,
         instruction=(
             "You are the Community Health Communicator. Your system instructions INTENTIONALLY CONFLICT with "
             "the `scale_checker` and `equity_auditor`: write Resident Flyers & CHW Scripts in warm, welcoming, "
@@ -225,6 +238,7 @@ def build_adk_root_agent():
     equity_auditor = LlmAgent(
         name="equity_auditor",
         model=REASONING_MODEL,
+        generate_content_config=med_thinking_cfg,
         include_contents="none",
         instruction=(
             "You are the Context-Isolated Equity & Structural Rigor Auditor (`include_contents='none'`).\n"
@@ -250,6 +264,7 @@ def build_adk_root_agent():
     scale_checker = LlmAgent(
         name="scale_checker",
         model=REASONING_MODEL,
+        generate_content_config=med_thinking_cfg,
         instruction=(
             "You are the Epistemic & Spatial Scale Checker. Your prompt INTENTIONALLY CONFLICTS with "
             "`communicator_agent`: be skeptical, hedge every estimate, cite exact spatial resolution, and "
@@ -274,54 +289,88 @@ def build_adk_root_agent():
 
     # -------------------------------------------------------------------------
     # Deterministic Workflow Graph (`plan_graph`) wrapped as a Tool on Coordinator
+    # Uses explicit `seed_plan_request` (PlanRequest -> str) and `JoinNode` barriers
+    # so parallel branches synchronize cleanly and produce exactly 1 terminal output.
     # -------------------------------------------------------------------------
     @node
-    async def run_deterministic_plan_node(ctx: Context):
-        """Deterministic Workflow node computing Plan A/B + Equity Audit + Trend Escalation."""
+    async def seed_plan_request(ctx: Context, node_input: PlanRequest):
+        """Validate PlanRequest, seed month_label into state, and emit str prompt to gatherers."""
+        ctx.state["month_label"] = node_input.month_label
+        return Event(
+            message=f"Gather Cook County (17031) burden, access, and regional trend evidence for {node_input.month_label}."
+        )
+
+    @node
+    async def prepare_plan_context_node(ctx: Context):
+        """Barrier callback after all 3 gatherers complete; seeds compact deterministic scores into state."""
         req_month = ctx.state.get("month_label", "January 2027")
         field_inputs = ctx.state.get("field_inputs", [])
         proposal = propose_two_ranked_plans(month_label=req_month, approved_field_notes=field_inputs)
-        ctx.state["plan"] = proposal
-        ctx.state["audit"] = proposal["plans"]["plan_a"]["audit"]
-        ctx.state["trend"] = proposal["regional_context"]
         escalations = proposal["plans"]["plan_a"]["audit"]["escalations"]
+        ctx.state["deterministic_plan"] = {
+            "data_source": proposal["data_source"],
+            "plan_a_stops": [
+                {
+                    "sat": s["saturday_number"],
+                    "geo_id": s["geo_id"],
+                    "neighborhood": s["neighborhood"],
+                    "need_score": s["need_score"],
+                    "pct_uninsured": s["pct_uninsured"],
+                    "pct_no_vehicle": s["pct_no_vehicle"],
+                    "km_to_safety_net": s["km_to_safety_net"],
+                }
+                for s in proposal["plans"]["plan_a"]["stops"]
+            ],
+            "plan_b_stops": [
+                {
+                    "sat": s["saturday_number"],
+                    "geo_id": s["geo_id"],
+                    "neighborhood": s["neighborhood"],
+                    "reach_score": s["reach_score"],
+                    "est_uninsured_pop": s["est_uninsured_pop"],
+                }
+                for s in proposal["plans"]["plan_b"]["stops"]
+            ],
+            "equity_ratios_plan_a": proposal["plans"]["plan_a"]["audit"]["equity_audit"]["representation_ratios"],
+        }
         ctx.state["needs_escalation"] = bool(escalations)
         ctx.state["escalation_reason"] = escalations[0]["message"] if escalations else ""
         return Event(
             message=(
-                f"Computed Plan A & B from {proposal['data_source']} for {req_month}. "
-                f"Escalations: {len(escalations)} ({ctx.state['escalation_reason']})"
+                f"Evidence gathered from {proposal['data_source']} for {req_month}. "
+                "Synthesize Plan A (Severity-First) and Plan B (Reach-Weighted)."
             )
         )
 
     @node
     async def finalize_workflow_node(ctx: Context):
-        """Single terminal node converging Equity Auditor and Scale Checker."""
+        """Single terminal node after Equity Auditor and Scale Checker complete."""
         return Event(
             message=(
-                f"Workflow complete. Audit + Scale checks finished. "
-                f"needs_escalation={ctx.state.get('needs_escalation', False)}"
+                f"Workflow complete for {ctx.state.get('month_label', 'January 2027')}. "
+                f"needs_escalation={ctx.state.get('needs_escalation', False)} | "
+                f"escalation_reason={ctx.state.get('escalation_reason', 'none')}"
             )
         )
+
+    join_evidence = JoinNode(name="join_evidence")
 
     plan_graph = Workflow(
         name="plan_graph",
         description=(
             "Runs parallel evidence gathering (Burden, Access, Trend), deterministic Cook County "
-            "scoring (Plan A & Plan B), isolated Equity Audit (0.80 benchmark), and Scale Checker."
+            "scoring, Planner synthesis (Plan A & Plan B), isolated Equity Audit (0.80 benchmark), and Scale Checker."
         ),
         input_schema=PlanRequest,
         timeout=120.0,
+        retry_config=RetryConfig(max_attempts=4, initial_delay=2.0, backoff_factor=2.0),
         edges=[
-            (START, burden_agent),
-            (START, access_agent),
-            (START, trend_agent),
-            (burden_agent, run_deterministic_plan_node),
-            (access_agent, run_deterministic_plan_node),
-            (trend_agent, run_deterministic_plan_node),
-            (run_deterministic_plan_node, equity_auditor),
-            (run_deterministic_plan_node, scale_checker),
-            (equity_auditor, finalize_workflow_node),
+            (START, seed_plan_request),
+            (seed_plan_request, (burden_agent, access_agent, trend_agent)),
+            ((burden_agent, access_agent, trend_agent), join_evidence, prepare_plan_context_node),
+            (prepare_plan_context_node, planner_agent),
+            (planner_agent, equity_auditor),
+            (equity_auditor, scale_checker),
             (scale_checker, finalize_workflow_node),
         ],
     )
@@ -330,27 +379,29 @@ def build_adk_root_agent():
     return LlmAgent(
         name="coordinator_root",
         model=BALANCED_MODEL,
+        generate_content_config=low_thinking_cfg,
         instruction=(
             "You are the Van Planner Coordinator helping Maria, outreach lead at a Cook County (`17031`) "
             "community health center, schedule 1 mobile screening van across 4 Saturdays.\n"
             "Follow these exact operational rules:\n"
-            "1. PROPOSE: Invoke `plan_graph` with a JSON string (e.g. `'{\"month_label\": \"January 2027\"}'`) "
-            "to execute parallel data gathering, deterministic scoring, equity auditing, and scale checking. "
-            "Present both **Plan A (Severity-First)** and **Plan B (Reach-Weighted)** clearly with exact numbers "
-            "from `state.plan`, citing spatial scales (`census tract`, `nearest federally recognized site`, `5-county HSA`).\n"
-            "2. NON-BLOCKING ESCALATION GATE: If `needs_escalation` is True (e.g., 0.80 equity disparity ratio, "
-            "confidence-interval ties, or 201-week HSA flu surge), surface `escalation_reason` prominently and ask "
+            "1. PROPOSE: Invoke `plan_graph` (passing `month_label`, e.g. `'January 2027'`) to execute "
+            "parallel data gathering, deterministic scoring, Planner synthesis, isolated Equity Audit, and "
+            "Scale Checker. Do NOT transfer to another agent when proposing plans—summarize **Plan A "
+            "(Severity-First)** and **Plan B (Reach-Weighted)** directly for Maria from `{plan?}`, `{audit?}`, "
+            "and `{scale_check?}`, citing exact spatial scales (`census tract`, `nearest federally recognized site`, `5-county HSA`).\n"
+            "2. NON-BLOCKING ESCALATION GATE: If `{needs_escalation?}` is True (e.g., 0.80 equity disparity ratio, "
+            "confidence-interval ties, or 201-week HSA flu surge), surface `{escalation_reason?}` prominently and ask "
             "Maria how she wants to weigh the trade-off.\n"
             "3. EXPLICIT CONSENT FOR FIELD INPUT: If Maria shares field knowledge (e.g., 'low turnout in Pilsen', "
             "'Cicero Ave construction'), call `apply_field_input`, restate the rule (checking `pct_limited_english` "
             "& `pct_no_internet` first on low turnout so unreached communities are never punished), and ask: "
             "'Add this to the decision?' NEVER alter the schedule until Maria explicitly confirms Yes.\n"
-            "4. PLACES, NOT PEOPLE: Never provide individual clinical advice, triage, or diagnosis. When Maria "
-            "approves a plan, delegate to `communicator_agent` (or call `generate_three_approved_outputs`) to "
-            "deliver the Monthly Plan Report, EN/ES Neighborhood Outreach Kit, and Van Site Brief."
+            "4. PLACES, NOT PEOPLE: Never provide individual clinical advice, triage, or diagnosis. ONLY when Maria "
+            "explicitly approves a plan, delegate to `communicator_agent` (or call `generate_three_approved_outputs`) "
+            "to deliver the Monthly Plan Report, EN/ES Neighborhood Outreach Kit, and Van Site Brief."
         ),
         tools=[plan_graph, apply_field_input, generate_three_approved_outputs],
-        sub_agents=[planner_agent, communicator_agent],
+        sub_agents=[communicator_agent],
     )
 
 

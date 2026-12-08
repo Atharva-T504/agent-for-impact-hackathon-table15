@@ -74,6 +74,23 @@ def gather_tract_evidence(county_fips: str = "17031") -> dict[str, Any]:
     """Gather race-free tract burden & access metrics (Burden + Access parallel branches)."""
     tracts, source = fetch_cook_tracts(county_fips)
     meta = get_county_meta(county_fips)
+    scored = score_tracts(tracts)
+    scored.sort(key=lambda x: x["need_score"], reverse=True)
+    compact_top = [
+        {
+            "geo_id": t["geo_id"],
+            "neighborhood": t["neighborhood"],
+            "total_pop": t["total_pop"],
+            "need_score": t["need_score"],
+            "reach_score": t["reach_score"],
+            "pct_uninsured": t["pct_uninsured"],
+            "pct_checkup": t["pct_checkup"],
+            "pct_no_vehicle": t["pct_no_vehicle"],
+            "km_to_safety_net": t["km_to_safety_net"],
+            "hpsa_score": t.get("hpsa_score", 0),
+        }
+        for t in scored[:8]
+    ]
     return {
         "resolution": "census_tract",
         "data_source": source,
@@ -81,7 +98,7 @@ def gather_tract_evidence(county_fips: str = "17031") -> dict[str, Any]:
         "county_name": meta["county_name"],
         "race_input_excluded": True,
         "tracts_count": len(tracts),
-        "tracts": tracts,
+        "top_tracts": compact_top,
         "caveat": (
             "PLACES values are modeled small-area prevalence estimates, not patient counts. "
             "Distances are straight-line upper bounds to the nearest federally recognized site."
@@ -95,7 +112,8 @@ def gather_supply_evidence(county_fips: str = "17031") -> dict[str, Any]:
     sites = fetch_care_sites()
     return {
         "resolution": "facility_point_and_federal_polygon",
-        "care_sites": sites,
+        "care_sites_count": len(sites),
+        "sample_safety_net_sites": sites[:8],
         "shortage_areas_live": meta["shortage_areas_live"],
         "note": "Cook County has 498 live shortage_areas (never UNION with shortage_facilities).",
     }
@@ -294,7 +312,7 @@ def build_schedules(
             "subtitle": subtitle,
             "min_spacing_km": min_spacing_km,
             "stops": stops,
-            "runner_ups": runner_ups,
+            "runner_ups": runner_ups[:5],
         }
 
     plan_a = _pick(
@@ -488,7 +506,7 @@ def propose_two_ranked_plans(
         "county": get_county_meta("17031"),
         "data_source": source,
         "month_label": month_label,
-        "care_sites": sites,
+        "care_sites": sites[:25],
         "regional_context": trends,
         "approved_field_notes": notes,
         "plans": plans_out,

@@ -106,6 +106,7 @@ async def run_live_adk(req: AdkRunRequest):
 
         content = types.Content(role="user", parts=[types.Part(text=req.prompt)])
         events_out: list[dict[str, Any]] = []
+        observed_state_keys: list[str] = []
 
         async for event in runner.run_async(
             user_id="maria_outreach",
@@ -114,17 +115,34 @@ async def run_live_adk(req: AdkRunRequest):
         ):
             parts_text = []
             tool_calls = []
+            state_written = []
+            if event.actions and event.actions.state_delta:
+                for k in event.actions.state_delta.keys():
+                    state_written.append(k)
+                    if k not in observed_state_keys:
+                        observed_state_keys.append(k)
+
             if event.content and event.content.parts:
                 for p in event.content.parts:
                     if getattr(p, "text", None):
                         parts_text.append(p.text)
                     if getattr(p, "function_call", None):
                         tool_calls.append(p.function_call.name)
-            if parts_text or tool_calls:
+                    if getattr(p, "function_response", None):
+                        resp_obj = getattr(p.function_response, "response", None)
+                        if isinstance(resp_obj, dict) and "error" in resp_obj:
+                            parts_text.append(f"[Tool Error: {resp_obj['error']}]")
+
+            # Skip pure user-echo wrapper events emitted by @node transitions unless they wrote state
+            if event.author == "plan_graph" and not state_written:
+                continue
+
+            if parts_text or tool_calls or state_written:
                 events_out.append({
                     "author": event.author,
                     "model": AGENT_MODEL_MAP.get(event.author, "deterministic_workflow_node"),
                     "tools": tool_calls,
+                    "state_written": state_written,
                     "text": "\n".join(parts_text),
                 })
 
@@ -133,13 +151,16 @@ async def run_live_adk(req: AdkRunRequest):
             user_id="maria_outreach",
             session_id=session.id,
         )
-        state_keys = list((updated_session.state or {}).keys()) if updated_session else []
+        if updated_session and updated_session.state:
+            for k in updated_session.state.keys():
+                if k not in observed_state_keys:
+                    observed_state_keys.append(k)
 
         return {
             "status": "ok",
             "agent_models": AGENT_MODEL_MAP,
             "events": events_out,
-            "session_state_keys": state_keys,
+            "session_state_keys": observed_state_keys,
         }
     except Exception as exc:
         return {

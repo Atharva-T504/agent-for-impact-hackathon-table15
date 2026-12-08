@@ -554,7 +554,10 @@
                   <span class="font-bold text-purple-800">${ev.author}</span>
                   ${ev.model ? `<span class="text-[10px] font-mono px-2 py-0.5 rounded bg-purple-50 text-purple-800 border border-purple-200">${ev.model}</span>` : ''}
                 </div>
-                ${ev.tools && ev.tools.length ? `<span class="text-[11px] font-mono px-2 py-0.5 rounded bg-stone-100 text-stone-700">tools: ${ev.tools.join(', ')}</span>` : ''}
+                <div class="flex flex-wrap items-center gap-1.5">
+                  ${ev.state_written && ev.state_written.length ? `<span class="text-[11px] font-mono px-2 py-0.5 rounded bg-emerald-50 text-emerald-800 border border-emerald-200">wrote: ${ev.state_written.join(', ')}</span>` : ''}
+                  ${ev.tools && ev.tools.length ? `<span class="text-[11px] font-mono px-2 py-0.5 rounded bg-stone-100 text-stone-700">tools: ${ev.tools.join(', ')}</span>` : ''}
+                </div>
               </div>
               <pre class="whitespace-pre-wrap text-stone-700 font-sans leading-relaxed">${ev.text || '(tool call only)'}</pre>
             </div>
