@@ -1,83 +1,56 @@
-# Data Lane Handoff — Fulton County, GA (`13121`)
+# Data Lane Handoff — Cook County, IL (`17031`)
 
 **GCP Project:** `qwiklabs-gcp-00-93e8f826303d` · **Dataset:** `a4i_health` (`US`)
 
 ---
 
-## 1. Run This Once in Cloud Shell (Takes ~15 Seconds)
+## 1. BigQuery Tables Ready for Your Team
 
-From the root of your cloned repo in Cloud Shell:
-
-```bash
-git checkout -b data
-python3 scripts/build_data_lane.py
-```
-
-This adds **3 Data Lane tables + 2 views** on top of the 8 starter tables:
-
-| Table / View | Who Can Query It | Grain | What It Contains |
-|---|---|---|---|
-| `a4i_health.planner_siting_tracts` (`v_planner_siting`) | **Planner Agent**, **Outreach Agent**, **BigQuery MCP**, **Frontend** | 326 tracts | **0 race/ethnicity columns.** Full health burden, flipped `pct_missed_checkup`, mobility, in-county & statewide cross-border safety-net distances, clinic operating hours (`nearest_safety_net_hours_wk`), `multilingual_outreach_flag`, and `van_need_score` (0–100) |
-| `a4i_health.county_context_guardrails` (`v_county_context`) | **All Agents**, **BigQuery MCP**, **Frontend** | 1 county row | Scale-locked regional respiratory trends (`2026-11-28`), county PM2.5 summary (`1.049x` spread), and HPSA `0/99` withdrawal status with mandatory `*_guardrail` strings |
-| `a4i_health.audit_demographics` | **Equity Auditor Agent ONLY** (`audit_clinic_schedule`) | 327 SVI tracts | CDC/ATSDR SVI 2022 Theme 3 (`pct_minority`, `pct_black_non_hisp`, `pct_hispanic`, `pct_asian_non_hisp`, `svi_theme3_racial_ethnic_index`), `-999` sentinels nulled |
+| Table / View | Who Uses It | What It Contains |
+|---|---|---|
+| `a4i_health.planner_siting_tracts` (`v_planner_siting`) | **Planner Agent, Communicator, BigQuery MCP, Frontend** | **0 race/ethnicity columns** (enforced by firewall check). Combines CDC PLACES 2025, SVI Themes 1/2/4, in-county & statewide safety-net distances, clinic hours (`TOT_OPER_HR_PER_WEEK`), federal `hpsa_score` (aggregated `MAX(HPSA_SCORE)` by 11-char tract, `0` when `NULL`, never `UNION`ed with `shortage_facilities`), `multilingual_outreach_flag`, and `van_need_score` (0–100) |
+| `a4i_health.audit_demographics` | **Equity Auditor Agent ONLY** (`audit_clinic_schedule`) | CDC/ATSDR SVI 2022 Theme 3 racial/ethnic tract estimates (`1,331` tracts, `30` `-999` sentinels nulled). **Never** expose to Planner |
+| `a4i_health.county_context_guardrails` (`v_county_context`) | **All Agents, BigQuery MCP, Frontend** | Scale-locked 1-row summary for Cook County: 498 live `shortage_areas` vs 32 `shortage_facilities`, 12 km PM2.5 grid guardrail, and regional NSSP respiratory ED trend guardrail |
 
 ---
 
-## 2. Handoff to Agent Lane (`data/tools.py` + BigQuery MCP)
+## 2. How the Agent Team Uses `data/tools.py`
 
-Import the custom Python tools directly into your ADK agents:
+Import the ready-to-use Python ADK FunctionTools directly from `data/tools.py`:
 
 ```python
 from data.tools import (
     propose_clinic_schedule,      # Planner Agent ONLY (race-blind)
     audit_clinic_schedule,        # Equity Auditor Agent ONLY (sees audit_demographics)
-    get_county_scale_guardrails,  # Clinical/Scale Reviewer & Planner
-    inspect_tract_detail,         # Planner & Bilingual Flyer/Outreach Agent
+    get_county_scale_guardrails,  # Trend / Scale Checker & Planner
+    inspect_tract_detail,         # Communicator / Flyer & Site Brief Agent
 )
 ```
 
-### How This Nails All 4 Judge Questions Automatically
-1. **Why >1 Agent (Structural Isolation):** `propose_clinic_schedule` + BigQuery MCP (`v_planner_siting`) have **zero racial/ethnic columns**. Only the separate **Equity Auditor Agent** holds `audit_clinic_schedule`, which queries `a4i_health.audit_demographics`.
-2. **Shared `session.state` Keys:**
-   * Planner writes `output_key="draft_plan"` (e.g., calling `propose_clinic_schedule(min_spacing_km=0.0, use_naive_incounty_distance=True)` on pass 1).
-   * Equity Auditor reads `{draft_plan}`, runs `audit_clinic_schedule(...)`, and writes `output_key="audit_report"` (`audit_verdict = "REVISE_REQUIRED"` when stops cluster `<3.5 km` apart or hit a **County-Line Border Mirage** where a clinic across the county border in `care_sites_state` is actually `<3.5 km` away!).
-   * Planner/Revision node reads `{audit_report}`, re-runs `propose_clinic_schedule(min_spacing_km=4.5, use_naive_incounty_distance=False, exclude_tract_ids=...)`, and writes `output_key="final_plan"`.
-3. **Conflicting System Prompts:**
-   * **Clinical/Equity Auditor:** *"Strict, skeptical, cite exact spatial scales (tract vs 12 km EPA grid vs 4-county HSA), refuse neighborhood respiratory or air claims, reject clustered or border-mirage stops."*
-   * **Community Outreach Writer:** *"Warm, 6th-grade reading level, plain English + Spanish when `multilingual_outreach_flag=True`, zero jargon or statistical hedging—write a bus-stop flyer and CHW script."*
+### How These Map to the 4 Judge Questions
+1. **Structural Isolation (Why Multi-Agent):** `propose_clinic_schedule` + `v_planner_siting` have **zero racial/ethnic columns**. Only `audit_clinic_schedule` queries `a4i_health.audit_demographics`.
+2. **Shared `session.state`:**
+   * **Planner** calls `propose_clinic_schedule(min_spacing_km=0.0, use_naive_incounty_distance=True)` → writes `state.plan` (Draft 1).
+   * **Equity Auditor** reads `state.plan`, calls `audit_clinic_schedule(...)` → writes `state.audit` (`audit_verdict = "REVISE_REQUIRED"` if stops cluster `<3.5 km` or hit a county-border clinic mirage).
+   * **Planner** revises with `min_spacing_km=4.5, use_naive_incounty_distance=False, exclude_tract_ids=...` → writes revised `state.plan` (Draft 2).
+3. **Conflicting Prompts:**
+   * **Scale Checker / Auditor:** *"Hedge, cite exact spatial resolution (tract vs 12 km grid vs multi-county HSA), refuse overreach, report `HPSA_SCORE` NULLs as 'no active federal designation' rather than 'no shortage'."*
+   * **Communicator:** *"Warm, plain language, 6th-grade reading level, English + Spanish when `multilingual_outreach_flag=True`."*
+4. **System Rejects Its Own First Answer:** Draft 1 (naive clustering / border mirage) → rejected by `audit_clinic_schedule` → revised to Draft 2.
 
 ---
 
-## 3. Verified Live Numbers for Story & Deck (`qwiklabs-gcp-00-93e8f826303d`)
+## 3. Scoring Methodology & Measured vs. Modeled Split
 
-Use **these exact numbers** from your live BigQuery load (note a couple of subtle differences from the static August README snapshot that prove you ran & checked the live pipeline!):
-
-* **Geography & Supply:** **326** residential census tracts (**1,066,710** residents), **61** federally recognized care sites inside Fulton County (**1,093** across Georgia in `care_sites_state`; all **407** HRSA Health Center sites report weekly operating hours: median **40 hrs/wk**, range **1–88 hrs/wk**; **0 of 91** Rural Health Clinics populate FTE columns).
-* **The Core Safety-Net Gap:**
-  * Median distance to *any* federal care site: **2.75 km** (worst: **12.44 km**).
-  * Median distance to a *safety-net* clinic (FQHC / Health Center): **3.21 km** (p90: **20.71 km**, worst: **28.64 km**).
-  * **135 of 326 tracts (41%)** travel further if uninsured (p90 extra distance: **15.91 km**, max extra: **23.46 km**).
-  * **443,800 residents across 120 tracts** live **> 5 km** from a safety-net clinic.
-* **Why Air Pollution Ranking Failed (Section 2 Hook):**
-  * Across Fulton's 327 air-modeled tracts, mean PM2.5 ranges only from **8.89 to 9.78 µg/m³** (`p90/p10 = 1.049×`, CV `1.87%`) because EPA's model runs on a **12 km grid**.
-  * Meanwhile, working-age uninsured (`pct_uninsured`, 18–64) spans **3.6% to 34.6%** (`p90/p10 = 3.111×`) and COPD spans **1.5% to 17.8%** (`p90/p10 = 3.702×`)—roughly **43× more spread above parity** than PM2.5.
-* **Live Respiratory Surge—At Regional Scale Only (`disease_weekly`):**
-  * Latest week **`2026-11-28`** (218 weeks total): **COVID (`0.62%`), Influenza (`3.11%`), and RSV (`0.30%`) are ALL `Increasing`**.
-  * **Scale Guardrail:** Computed for Health Service Area `Fulton (Atlanta), GA - DeKalb, GA`, shared identically across **Clayton, DeKalb, Fulton, and Gwinnett** counties. Tells the van *what season/supplies to pack* (flu/respiratory education), **never** *which street has an outbreak*.
-* **Live Validation Suite (`30 PASS, 3 WARN, 0 FAIL`):**
-  1. `WARN`: **99 of 99** Fulton HPSA primary-care shortage area designations are `Proposed For Withdrawal` (`HPSA_WITHDRAWAL_DT` is 100% NULL—a trap!), leaving **0 live `shortage_areas`**.
-  2. `WARN`: **1 of 327 tracts (0.3%)** is modeled by EPA in `exposure_tracts` but suppressed by CDC PLACES in `burden_tracts` due to low population—why all joins must be `LEFT JOIN` from `burden_tracts`.
-  3. `WARN`: **0 live designated shortage areas** in Fulton—silence in `shortage_areas` is a federal designation status finding, not proof that Atlanta neighborhoods have enough doctors.
-  *(Bonus rigor note: CDC updated the Socrata PM2.5 feed since August so Fulton now has all 730 distinct dates across `['2021', '2022']` with `MULT=1`—proving why dynamic grain checks beat hardcoded `/ 2` divisors!)*
+* **`van_need_score` (0–100, residential tracts `>= 250` pop):**
+  * **40% Unmet Care Need (100% Modeled — CDC PLACES 2025):** Individual `PERCENT_RANK()` on working-age uninsured 18–64 (`pct_uninsured_18_64`), missed checkups (`100 - pct_checkup`), diabetes, high BP, asthma, and COPD.
+  * **35% Safety-Net Access Gap (Measured Geometry + Federal HPSA):** `55%` statewide safety-net distance (`ST_DISTANCE` upper bound) + `25%` uninsured extra-km gap + `20%` `COALESCE(hpsa_score / 25.0, 0) * 100`.
+  * **25% Mobility Barrier (Survey + Modeled):** `pct_no_vehicle` (SVI/ACS survey), `pct_lack_transport` (falls back to `pct_no_vehicle` if absent), `pct_mobility_difficulty` (PLACES modeled).
 
 ---
 
-## 4. Measured vs. Modeled Cheat-Sheet (Judges Check This!)
+## 4. Cook County (`17031`) Key Facts & Traps for Story Lane
 
-| Metric | Measured or Modeled? | True Spatial Resolution | Caveat to State Out Loud |
-|---|---|---|---|
-| `km_to_any_care`, `km_to_safety_net` | **Measured** (`ST_DISTANCE`) | Tract centroid → Facility point | Straight-line (not road/bus time); **upper bound** (federal CMS/HRSA list excludes free/county clinics & pharmacies) |
-| `pct_uninsured_18_64`, `pct_checkup`, chronic/disability % | **Modeled** (CDC PLACES 2025 MRP) | Census tract (~4,000 people) | Small-area model projections smoothed toward the mean; 1% differences overlap within 95% CIs |
-| `pct_no_vehicle`, `pct_limited_english`, SVI Themes & Audit Race % | **Survey Estimate** (ACS 5-yr via SVI 2022) | Census tract (~4,000 people) | Sampling margins of error; `-999` missing sentinels nulled (1 Fulton tract lacks vehicle data) |
-| `mean_pm`, `days_over_*` | **Modeled** (EPA fused downscaler) | **12 km grid** (wearing 11-digit tract ID) | Cannot rank neighborhoods (`1.049×` p90/p10 spread) |
-| `percent_visits_covid / influenza / rsv` | **Measured aggregate** (CDC NSSP ED visits) | **4-county Health Service Area** | Written onto county FIPS `13121`, but identical for Clayton, DeKalb, Fulton & Gwinnett |
+* **Only county in the challenge with ALL signals populated:** `1,328` PLACES tracts (`5,275,505` residents), live `shortage_areas` (**498 designated of 934**—436 `Proposed For Withdrawal` filtered out!), live `shortage_facilities` (**32**, including **MCC-Chicago federal jail**—never `UNION` with `shortage_areas`!), and live `disease_weekly` respiratory trends.
+* **Safety-net gap:** **308 of 1,328 tracts (23%)** travel further for a safety-net clinic than for any care site; worst safety-net distance is **20.7 km**.
+* **Measured vs. Modeled caveats:** Straight-line distance is an **upper bound** (federal CMS/HRSA sites only; excludes free/county clinics & pharmacies); PLACES rates are **modeled estimates**; PM2.5 is a **12 km grid** (county/bad-air days only); `disease_weekly` is a **multi-county Health Service Area** (never neighborhood-level).

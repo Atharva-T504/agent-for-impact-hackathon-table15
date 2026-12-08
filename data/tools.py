@@ -144,6 +144,10 @@ def propose_clinic_schedule(
       nearest_statewide_safety_net_name,
       nearest_statewide_safety_net_city,
       nearest_safety_net_hours_wk,
+      hpsa_score,
+      hpsa_score_norm,
+      is_hpsa_designated,
+      hpsa_status_note,
       multilingual_outreach_flag,
       offline_flyer_priority_flag
     FROM `{T}.planner_siting_tracts`
