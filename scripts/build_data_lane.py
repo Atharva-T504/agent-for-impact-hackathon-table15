@@ -233,6 +233,12 @@ def load_audit_table(bq: bigquery.Client, project: str, dataset: str, df: pd.Dat
 def build_planner_siting_table(bq: bigquery.Client, project: str, dataset: str) -> int:
     print("[2/4] Building Planner-safe table `planner_siting_tracts` & view `v_planner_siting`...")
     T = f"{project}.{dataset}"
+    burden_cols = {f.name for f in bq.get_table(f"{T}.burden_tracts").schema}
+    lack_transport_expr = (
+        "b.pct_lack_transport"
+        if "pct_lack_transport" in burden_cols
+        else "CAST(NULL AS FLOAT64) AS pct_lack_transport"
+    )
     sql = f"""
     CREATE OR REPLACE TABLE `{T}.planner_siting_tracts`
     OPTIONS(
@@ -266,7 +272,7 @@ def build_planner_siting_table(bq: bigquery.Client, project: str, dataset: str) 
         -- Mobility & structural barriers (CDC SVI Themes 1, 2, 4 + PLACES)
         b.pct_no_vehicle,
         b.pctile_no_vehicle,
-        b.pct_lack_transport,
+        {lack_transport_expr},
         b.pct_mobility_difficulty,
         b.pct_selfcare_difficulty,
         b.pct_indep_living_difficulty,
@@ -333,6 +339,21 @@ def build_planner_siting_table(bq: bigquery.Client, project: str, dataset: str) 
       WHERE s.site_kind IN ('FQHC', 'Health Center site')
       GROUP BY t.geo_id
     ),
+    hpsa_tract AS (
+      -- Aggregate before joining so tracts in >1 HPSA designation never duplicate rows.
+      -- Keep only 11-char tract-level GEO_IDs; never UNION with shortage_facilities.
+      SELECT
+        LPAD(TRIM(CAST(GEO_ID AS STRING)), 11, '0') AS geo_id,
+        MAX(HPSA_SCORE) AS hpsa_score
+      FROM `{T}.shortage_areas`
+      WHERE geo_id_len = 11 AND HPSA_SCORE IS NOT NULL
+      GROUP BY 1
+    ),
+    hpsa_county_flag AS (
+      SELECT COUNT(*) > 0 AS has_live_hpsa
+      FROM `{T}.shortage_areas`
+      WHERE geo_id_len = 11 AND HPSA_SCORE IS NOT NULL
+    ),
     joined AS (
       SELECT
         t.* EXCEPT(pt),
@@ -346,6 +367,14 @@ def build_planner_siting_table(bq: bigquery.Client, project: str, dataset: str) 
         sw.nearest_statewide.name AS nearest_statewide_safety_net_name,
         sw.nearest_statewide.city AS nearest_statewide_safety_net_city,
         COALESCE(ic.nearest_in_county.hours_wk, hrs.nearest_hrsa_hours_wk) AS nearest_safety_net_hours_wk,
+        h.hpsa_score,
+        ROUND(COALESCE(h.hpsa_score / 25.0, 0.0), 3) AS hpsa_score_norm,
+        (h.hpsa_score IS NOT NULL) AS is_hpsa_designated,
+        CASE
+          WHEN h.hpsa_score IS NOT NULL THEN CONCAT('Designated Primary Care HPSA (score ', CAST(CAST(h.hpsa_score AS INT64) AS STRING), '/25)')
+          ELSE 'No active federal HPSA designation (absence of designation is NOT proof of adequate care)'
+        END AS hpsa_status_note,
+        hf.has_live_hpsa,
         -- Percentile ranks across residential tracts (0 to 100)
         ROUND(100.0 * PERCENT_RANK() OVER (ORDER BY COALESCE(t.pct_uninsured_18_64, 0)), 1) AS pr_uninsured,
         ROUND(100.0 * PERCENT_RANK() OVER (ORDER BY COALESCE(t.pct_missed_checkup, 0)), 1) AS pr_missed_checkup,
@@ -368,14 +397,19 @@ def build_planner_siting_table(bq: bigquery.Client, project: str, dataset: str) 
       LEFT JOIN in_county_sn ic USING (geo_id)
       LEFT JOIN in_county_hrsa_hrs hrs USING (geo_id)
       LEFT JOIN statewide_sn sw USING (geo_id)
+      LEFT JOIN hpsa_tract h USING (geo_id)
+      CROSS JOIN hpsa_county_flag hf
     ),
     scored AS (
       SELECT
         j.*,
         -- Pillar 1 (40%): Unmet Clinical & Insurance Need
         ROUND(0.35 * pr_uninsured + 0.25 * pr_missed_checkup + 0.25 * pr_chronic_screenable + 0.15 * pr_respiratory, 1) AS unmet_care_score,
-        -- Pillar 2 (35%): Safety-Net Distance Gap (border-aware statewide distance + uninsured extra km)
-        ROUND(0.70 * pr_safety_net_dist_statewide + 0.30 * pr_safety_net_gap, 1) AS access_gap_score,
+        -- Pillar 2 (35%): Safety-Net Distance Gap + HPSA_SCORE/25 when shortage_areas has live rows
+        CASE
+          WHEN j.has_live_hpsa THEN ROUND(0.55 * pr_safety_net_dist_statewide + 0.25 * pr_safety_net_gap + 0.20 * (j.hpsa_score_norm * 100.0), 1)
+          ELSE ROUND(0.70 * pr_safety_net_dist_statewide + 0.30 * pr_safety_net_gap, 1)
+        END AS access_gap_score,
         -- Naive in-county access score (kept so Auditor can detect county-border distortion!)
         ROUND(0.70 * pr_safety_net_dist_incounty + 0.30 * pr_safety_net_gap, 1) AS naive_incounty_access_score,
         -- Pillar 3 (25%): Mobility & Transit Friction
@@ -399,6 +433,7 @@ def build_planner_siting_table(bq: bigquery.Client, project: str, dataset: str) 
           CASE WHEN COALESCE(s.total_pop, 0) < 250 THEN 0.0
                ELSE ROUND(0.40 * s.unmet_care_score + 0.35 * s.access_gap_score + 0.25 * s.mobility_barrier_score, 1)
           END DESC,
+          COALESCE(s.hpsa_score, 0) DESC,
           s.total_pop DESC
       ) AS van_need_rank,
       -- Actionable Outreach / Flyer flags for Agent 3 (Explanation Agent)
