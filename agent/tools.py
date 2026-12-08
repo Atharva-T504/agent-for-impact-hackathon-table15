@@ -169,25 +169,37 @@ def score_tracts(tracts: list[dict[str, Any]]) -> list[dict[str, Any]]:
 
     scored = []
     for t in tracts:
-        unmet_care = statistics.mean([
-            _norm(float(t.get("pct_uninsured") or 0), *r_unins),
-            _norm(100.0 - float(t.get("pct_checkup") or 0), 100.0 - r_chk[1], 100.0 - r_chk[0]),
-            _norm(float(t.get("pct_diabetes") or 0), *r_diab),
-            _norm(float(t.get("pct_high_bp") or 0), *r_bp),
-            _norm(float(t.get("pct_asthma") or 0), *r_asth),
-            _norm(float(t.get("pct_copd") or 0), *r_copd),
-        ])
-        access_gap = statistics.mean([
-            _norm(float(t.get("km_to_safety_net") or 0), *r_net),
-            _norm(float(t.get("extra_km_if_uninsured") or 0), *r_gap),
-        ])
-        mobility = statistics.mean([
-            _norm(float(t.get("pct_no_vehicle") or 0), *r_noveh),
-            _norm(float(t.get("pct_lack_transport") or 0), *r_lackt),
-            _norm(float(t.get("pct_mobility_difficulty") or 0), *r_mob),
-        ])
-        need_score = round((0.40 * unmet_care + 0.35 * access_gap + 0.25 * mobility) * 100.0, 2)
         est_uninsured_pop = round(float(t.get("total_pop") or 0) * (float(t.get("pct_uninsured") or 0) / 100.0))
+
+        # When live Data Lane `v_planner_siting` provides pre-computed PERCENT_RANK scores, use them directly!
+        if t.get("van_need_score") is not None:
+            need_score = round(float(t["van_need_score"]), 2)
+            unmet_comp = round(float(t.get("unmet_care_score") or 0), 1)
+            access_comp = round(float(t.get("access_gap_score") or 0), 1)
+            mobility_comp = round(float(t.get("mobility_barrier_score") or 0), 1)
+        else:
+            unmet_care = statistics.mean([
+                _norm(float(t.get("pct_uninsured") or 0), *r_unins),
+                _norm(100.0 - float(t.get("pct_checkup") or 0), 100.0 - r_chk[1], 100.0 - r_chk[0]),
+                _norm(float(t.get("pct_diabetes") or 0), *r_diab),
+                _norm(float(t.get("pct_high_bp") or 0), *r_bp),
+                _norm(float(t.get("pct_asthma") or 0), *r_asth),
+                _norm(float(t.get("pct_copd") or 0), *r_copd),
+            ])
+            access_gap = statistics.mean([
+                _norm(float(t.get("km_to_safety_net") or 0), *r_net),
+                _norm(float(t.get("extra_km_if_uninsured") or 0), *r_gap),
+            ])
+            mobility = statistics.mean([
+                _norm(float(t.get("pct_no_vehicle") or 0), *r_noveh),
+                _norm(float(t.get("pct_lack_transport") or 0), *r_lackt),
+                _norm(float(t.get("pct_mobility_difficulty") or 0), *r_mob),
+            ])
+            need_score = round((0.40 * unmet_care + 0.35 * access_gap + 0.25 * mobility) * 100.0, 2)
+            unmet_comp = round(unmet_care * 100.0, 1)
+            access_comp = round(access_gap * 100.0, 1)
+            mobility_comp = round(mobility * 100.0, 1)
+
         reach_score = round(need_score * (0.65 + 0.35 * min(1.5, est_uninsured_pop / 750.0)), 2)
 
         scored.append({
@@ -195,9 +207,9 @@ def score_tracts(tracts: list[dict[str, Any]]) -> list[dict[str, Any]]:
             "need_score": need_score,
             "reach_score": reach_score,
             "est_uninsured_pop": est_uninsured_pop,
-            "unmet_care_component": round(unmet_care * 100.0, 1),
-            "access_gap_component": round(access_gap * 100.0, 1),
-            "mobility_component": round(mobility * 100.0, 1),
+            "unmet_care_component": unmet_comp,
+            "access_gap_component": access_comp,
+            "mobility_component": mobility_comp,
         })
     return scored
 
