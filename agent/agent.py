@@ -162,6 +162,16 @@ def build_adk_root_agent():
             )
         )
 
+    @node
+    async def finalize_workflow_node(ctx: Context):
+        """Single terminal node converging Equity Auditor and Scale Checker."""
+        return Event(
+            message=(
+                f"Workflow complete. Audit + Scale checks finished. "
+                f"needs_escalation={ctx.state.get('needs_escalation', False)}"
+            )
+        )
+
     plan_graph = Workflow(
         name="plan_graph",
         description="Runs parallel evidence gathering, deterministic scoring, equity audit, and scale checks for Cook County.",
@@ -176,6 +186,8 @@ def build_adk_root_agent():
             (trend_agent, run_deterministic_plan_node),
             (run_deterministic_plan_node, equity_auditor),
             (run_deterministic_plan_node, scale_checker),
+            (equity_auditor, finalize_workflow_node),
+            (scale_checker, finalize_workflow_node),
         ],
     )
 
