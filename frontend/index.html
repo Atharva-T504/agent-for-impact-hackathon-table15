@@ -514,6 +514,10 @@
         });
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
         const data = await res.json();
+        if (data.status === 'error') {
+          box.innerHTML = `<div class="p-3 rounded-lg bg-rose-50 border border-rose-200 text-rose-900"><strong>ADK Error:</strong> ${data.error}</div>`;
+          return;
+        }
         box.innerHTML = `
           <div class="p-2.5 rounded-lg bg-emerald-50 border border-emerald-200 text-emerald-900">
             <strong>session.state keys written:</strong> <code class="font-mono">${(data.session_state_keys || []).join(', ') || 'none'}</code>
@@ -575,6 +579,10 @@
         });
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
         const data = await res.json();
+        if (data.status === 'error') {
+          box.innerHTML = `<div class="p-3 rounded-lg bg-rose-50 border border-rose-200 text-rose-900"><strong>ADK Error:</strong> ${data.error}</div>`;
+          return;
+        }
         box.innerHTML = `
           <div class="p-2.5 rounded-lg bg-emerald-50 border border-emerald-200 text-emerald-900">
             <strong>session.state keys written:</strong> <code class="font-mono">${(data.session_state_keys || []).join(', ') || 'none'}</code>

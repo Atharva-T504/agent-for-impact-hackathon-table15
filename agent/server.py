@@ -87,51 +87,57 @@ def approve(req: ApproveRequest):
 @app.post("/api/adk-run")
 async def run_live_adk(req: AdkRunRequest):
     """Execute the real Google ADK multi-agent pipeline and return per-agent events + session.state."""
-    from google.adk.runners import InMemoryRunner
-    from google.genai import types
+    try:
+        from google.adk.runners import InMemoryRunner
+        from google.genai import types
 
-    adk_agent = build_adk_root_agent()
-    runner = InMemoryRunner(agent=adk_agent, app_name="van_planner_adk")
-    session = await runner.session_service.create_session(
-        app_name="van_planner_adk",
-        user_id="maria_outreach",
-    )
+        adk_agent = build_adk_root_agent()
+        runner = InMemoryRunner(agent=adk_agent, app_name="van_planner_adk")
+        session = await runner.session_service.create_session(
+            app_name="van_planner_adk",
+            user_id="maria_outreach",
+        )
 
-    content = types.Content(role="user", parts=[types.Part(text=req.prompt)])
-    events_out: list[dict[str, Any]] = []
+        content = types.Content(role="user", parts=[types.Part(text=req.prompt)])
+        events_out: list[dict[str, Any]] = []
 
-    async for event in runner.run_async(
-        user_id="maria_outreach",
-        session_id=session.id,
-        new_message=content,
-    ):
-        parts_text = []
-        tool_calls = []
-        if event.content and event.content.parts:
-            for p in event.content.parts:
-                if getattr(p, "text", None):
-                    parts_text.append(p.text)
-                if getattr(p, "function_call", None):
-                    tool_calls.append(p.function_call.name)
-        if parts_text or tool_calls:
-            events_out.append({
-                "author": event.author,
-                "tools": tool_calls,
-                "text": "\n".join(parts_text),
-            })
+        async for event in runner.run_async(
+            user_id="maria_outreach",
+            session_id=session.id,
+            new_message=content,
+        ):
+            parts_text = []
+            tool_calls = []
+            if event.content and event.content.parts:
+                for p in event.content.parts:
+                    if getattr(p, "text", None):
+                        parts_text.append(p.text)
+                    if getattr(p, "function_call", None):
+                        tool_calls.append(p.function_call.name)
+            if parts_text or tool_calls:
+                events_out.append({
+                    "author": event.author,
+                    "tools": tool_calls,
+                    "text": "\n".join(parts_text),
+                })
 
-    updated_session = await runner.session_service.get_session(
-        app_name="van_planner_adk",
-        user_id="maria_outreach",
-        session_id=session.id,
-    )
-    state_keys = list((updated_session.state or {}).keys()) if updated_session else []
+        updated_session = await runner.session_service.get_session(
+            app_name="van_planner_adk",
+            user_id="maria_outreach",
+            session_id=session.id,
+        )
+        state_keys = list((updated_session.state or {}).keys()) if updated_session else []
 
-    return {
-        "status": "ok",
-        "events": events_out,
-        "session_state_keys": state_keys,
-    }
+        return {
+            "status": "ok",
+            "events": events_out,
+            "session_state_keys": state_keys,
+        }
+    except Exception as exc:
+        return {
+            "status": "error",
+            "error": f"{type(exc).__name__}: {exc}",
+        }
 
 
 @app.get("/")
