@@ -23,7 +23,7 @@ from .tools import (
     trend_summary,
 )
 
-MODEL_NAME = os.getenv("ADK_MODEL", "gemini-2.5-flash")
+MODEL_NAME = os.getenv("ADK_MODEL", "gemini-3.6-flash")
 MCP_TOOLBOX_URL = os.getenv("MCP_TOOLBOX_URL", "")
 
 
