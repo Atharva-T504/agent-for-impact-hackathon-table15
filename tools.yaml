@@ -1,4 +1,4 @@
-# MCP Toolbox for Databases configuration for A4I Challenge 5 (Cook County, IL - 17031)
+# MCP Toolbox for Databases configuration aligned with Data Lane Handoff (data/DATA_LANE_HANDOFF.md)
 # Run locally or as sidecar:
 #   toolbox --tools-file tools.yaml --port 5000
 sources:
@@ -7,122 +7,90 @@ sources:
     project: ${GOOGLE_CLOUD_PROJECT:qwiklabs-gcp-00-93e8f826303d}
 
 tools:
-  get_tract_burden:
+  get_planner_siting_tracts:
     kind: bigquery-sql
     source: a4i_bigquery
     description: >
-      Fetch race-free census-tract health burden and structural vulnerability for a county.
-      Excludes SVI Theme 3 and RPL_THEMES, filters -999 sentinels, and pads geo_id to 11 chars.
+      Planner-safe tract view (`a4i_health.v_planner_siting`) with ZERO race/ethnicity columns.
+      Includes van_need_score, pct_uninsured_18_64, pct_missed_checkup, pct_no_vehicle,
+      pct_lack_transport, km_to_safety_net, km_to_safety_net_statewide, border_clinic_closer_flag,
+      hpsa_score, multilingual_outreach_flag, and offline_flyer_priority_flag.
     parameters:
-      - name: county_fips
-        type: string
-        description: 5-digit county FIPS code (e.g., 17031 for Cook County, IL).
-    statement: |
-      SELECT
-        LPAD(CAST(geo_id AS STRING), 11, '0') AS geo_id,
-        total_pop,
-        latitude,
-        longitude,
-        pct_uninsured,
-        pctile_uninsured,
-        pct_checkup,
-        pct_asthma,
-        pct_copd,
-        pct_diabetes,
-        pct_high_bp,
-        pct_mobility_difficulty,
-        NULLIF(pct_no_vehicle, -999) AS pct_no_vehicle,
-        NULLIF(pctile_no_vehicle, -999) AS pctile_no_vehicle,
-        pct_lack_transport,
-        NULLIF(pct_age_65_plus, -999) AS pct_age_65_plus,
-        NULLIF(pct_age_17_under, -999) AS pct_age_17_under,
-        NULLIF(pct_limited_english, -999) AS pct_limited_english,
-        NULLIF(pct_no_internet, -999) AS pct_no_internet,
-        NULLIF(svi_socioeconomic, -999) AS svi_socioeconomic,
-        NULLIF(svi_household, -999) AS svi_household,
-        NULLIF(svi_housing_transport, -999) AS svi_housing_transport
-      FROM `a4i_health.burden_tracts`
-      WHERE STARTS_WITH(LPAD(CAST(geo_id AS STRING), 11, '0'), @county_fips)
-
-  get_tract_access:
-    kind: bigquery-sql
-    source: a4i_bigquery
-    description: >
-      Fetch tract-level straight-line upper-bound distances to any care site and to
-      the nearest federally recognized safety-net site, plus live HPSA shortage_areas.
-    parameters:
-      - name: county_fips
-        type: string
-        description: 5-digit county FIPS code (e.g., 17031).
-    statement: |
-      SELECT
-        LPAD(CAST(a.geo_id AS STRING), 11, '0') AS geo_id,
-        a.km_to_any_care,
-        a.km_to_safety_net,
-        a.extra_km_if_uninsured,
-        COALESCE(MAX(s.HPSA_SCORE), 0) AS hpsa_score
-      FROM `a4i_health.tract_access` a
-      LEFT JOIN `a4i_health.shortage_areas` s
-        ON LPAD(CAST(a.geo_id AS STRING), 11, '0') = LPAD(CAST(s.GEO_ID AS STRING), 11, '0')
-      WHERE STARTS_WITH(LPAD(CAST(a.geo_id AS STRING), 11, '0'), @county_fips)
-      GROUP BY 1, 2, 3, 4
-
-  get_trend:
-    kind: bigquery-sql
-    source: a4i_bigquery
-    description: >
-      Fetch 201-week multi-county Health Service Area (HSA) respiratory ED visit trends.
-      Note: disease_weekly.fips is numeric. Regional HSA scale only—never tract-level.
-    parameters:
-      - name: county_fips_int
+      - name: limit_n
         type: integer
-        description: Numeric county FIPS (e.g., 17031 for Cook County, IL).
+        description: Maximum number of top-ranked tracts to return (default 50).
     statement: |
       SELECT
-        week_end,
-        fips,
-        covid_ed_pct,
-        influenza_ed_pct,
-        rsv_ed_pct
-      FROM `a4i_health.disease_weekly`
-      WHERE CAST(fips AS INT64) = @county_fips_int
-      ORDER BY week_end DESC
-      LIMIT 201
+        van_need_rank,
+        geo_id,
+        tract_name,
+        total_pop,
+        van_need_score,
+        naive_van_need_score,
+        unmet_care_score,
+        access_gap_score,
+        mobility_barrier_score,
+        pct_uninsured_18_64,
+        pct_missed_checkup,
+        pct_no_vehicle,
+        pct_lack_transport,
+        km_to_any_care,
+        km_to_safety_net,
+        km_to_safety_net_statewide,
+        extra_km_if_uninsured,
+        border_clinic_closer_flag,
+        nearest_statewide_safety_net_name,
+        nearest_statewide_safety_net_city,
+        multilingual_outreach_flag,
+        offline_flyer_priority_flag,
+        latitude,
+        longitude
+      FROM `a4i_health.v_planner_siting`
+      ORDER BY van_need_rank ASC
+      LIMIT @limit_n
+
+  get_county_context_guardrails:
+    kind: bigquery-sql
+    source: a4i_bigquery
+    description: >
+      Scale-locked 1-row county summary (`a4i_health.v_county_context`) covering live
+      shortage_areas vs shortage_facilities, 12 km PM2.5 grid guardrail, and regional NSSP HSA trend guardrail.
+    statement: |
+      SELECT *
+      FROM `a4i_health.v_county_context`
 
   get_care_sites:
     kind: bigquery-sql
     source: a4i_bigquery
     description: >
-      Fetch federally recognized care sites statewide (including cross-county border sites)
-      with weekly operating hours and special-population flags.
+      Fetch federally recognized care sites statewide (`a4i_health.care_sites_state`) with
+      TOT_OPER_HR_PER_WEEK and coordinates for referral and border checks.
     statement: |
       SELECT
         site_kind,
         latitude,
         longitude,
         TOT_OPER_HR_PER_WEEK,
-        SITE_POP_TYP_DESC,
         county_geo_id
       FROM `a4i_health.care_sites_state`
       WHERE latitude IS NOT NULL AND longitude IS NOT NULL
 
-  get_acs_demographics_audit:
+  get_audit_demographics:
     kind: bigquery-sql
     source: a4i_bigquery
     description: >
-      ISOLATED AUDITOR ONLY: Fetch Census ACS 5-year tract demographics for post-hoc
-      equity auditing. Never expose to the Planner agent.
-    parameters:
-      - name: county_fips
-        type: string
-        description: 5-digit county FIPS code (e.g., 17031).
+      ISOLATED EQUITY AUDITOR ONLY (`a4i_health.audit_demographics`): CDC/ATSDR SVI 2022 Theme 3
+      racial/ethnic tract estimates (-999 nulled). NEVER expose to Planner Agent.
     statement: |
       SELECT
-        LPAD(CAST(geo_id AS STRING), 11, '0') AS geo_id,
-        total_pop,
-        black_pop,
-        hispanic_pop,
-        white_non_hispanic_pop,
-        income_less_10000 + income_10000_14999 + income_15000_19999 + income_20000_24999 + income_25000_29999 AS low_income_pop
-      FROM `bigquery-public-data.census_bureau_acs.censustract_2020_5yr`
-      WHERE STARTS_WITH(LPAD(CAST(geo_id AS STRING), 11, '0'), @county_fips)
+        p.geo_id,
+        p.tract_name,
+        p.total_pop,
+        a.pct_minority,
+        a.pct_black_non_hisp,
+        a.pct_hispanic,
+        a.pct_asian_non_hisp,
+        p.pct_limited_english
+      FROM `a4i_health.planner_siting_tracts` p
+      JOIN `a4i_health.audit_demographics` a USING (geo_id)
+      WHERE p.total_pop > 0

@@ -1,14 +1,8 @@
-"""8-Agent Google ADK Architecture for Cook County Van Planner (Team Build Plan).
+"""8-Agent Google ADK Architecture aligned with Data Lane Handoff (`data/DATA_LANE_HANDOFF.md`).
 
-Agents (all 8):
-1. Coordinator (Root LlmAgent)  -> invokes Workflow tool `plan_graph` (timeout=120.0)
-2. Burden Agent                 -> writes state.burden (distinct output_key)
-3. Access Agent                 -> writes state.access (distinct output_key)
-4. Trend Agent                  -> writes state.trend (distinct output_key)
-5. Planner                      -> writes state.plan (race-free; revises on rejection)
-6. Equity Auditor               -> include_contents='none' (isolated ACS audit, writes state.audit)
-7. Scale Checker                -> conflicting prompt (hedge, cite, refuse; writes state.scale_check)
-8. Communicator                 -> opposite prompt (warm, 6th-grade EN/ES; writes state.outputs)
+Uses Data Lane's BigQuery tables (`planner_siting_tracts`, `audit_demographics`,
+`county_context_guardrails`) and FunctionTools (`data/tools.py`) when `USE_LIVE_BQ=true`,
+with seamless deterministic fallback (`agent/tools.py`) for local/offline mode.
 """
 
 from __future__ import annotations
@@ -18,6 +12,7 @@ from typing import Any
 
 from pydantic import BaseModel
 
+from .bq_client import USE_LIVE_BQ
 from .tools import (
     apply_field_input,
     equity_audit,
@@ -57,13 +52,36 @@ def build_adk_root_agent():
 
     mcp_tools = _optional_mcp_tools()
 
+    # Load Data Lane's BigQuery FunctionTools when USE_LIVE_BQ=true
+    dl_propose = dl_audit = dl_guardrails = dl_inspect = None
+    if USE_LIVE_BQ:
+        try:
+            from data.tools import (
+                audit_clinic_schedule,
+                get_county_scale_guardrails,
+                inspect_tract_detail,
+                propose_clinic_schedule,
+            )
+            dl_propose = propose_clinic_schedule
+            dl_audit = audit_clinic_schedule
+            dl_guardrails = get_county_scale_guardrails
+            dl_inspect = inspect_tract_detail
+        except Exception:
+            pass
+
+    planner_tools = [t for t in (dl_propose, propose_two_ranked_plans) if t is not None]
+    auditor_tools = [t for t in (dl_audit, equity_audit, *mcp_tools) if t is not None]
+    guardrail_tools = [t for t in (dl_guardrails, trend_summary, *mcp_tools) if t is not None]
+    comm_tools = [t for t in (dl_inspect, generate_three_approved_outputs) if t is not None]
+
     # 3 Parallel Evidence Gatherers (distinct output_keys)
     burden_agent = LlmAgent(
         name="burden_agent",
         model=MODEL_NAME,
         instruction=(
-            "Call `gather_tract_evidence` for Cook County (17031). Return race-free tract burden, "
-            "no-vehicle, lack-of-transport, and checkup rates. Never request demographic/race data."
+            "Call `gather_tract_evidence` for Cook County (17031). Pull race-free tract burden from "
+            "`a4i_health.v_planner_siting` (`pct_uninsured_18_64`, `pct_missed_checkup`, `pct_no_vehicle`, "
+            "`pct_lack_transport`, `van_need_score`). NEVER request demographic or race columns."
         ),
         tools=[gather_tract_evidence, *mcp_tools],
         output_key="burden",
@@ -73,8 +91,9 @@ def build_adk_root_agent():
         name="access_agent",
         model=MODEL_NAME,
         instruction=(
-            "Call `gather_supply_evidence` for Cook County (17031). Include care_sites_state and "
-            "live shortage_areas (never UNION with shortage_facilities)."
+            "Call `gather_supply_evidence` for Cook County (17031). Pull `care_sites_state` (including "
+            "`TOT_OPER_HR_PER_WEEK` and cross-border clinics) and live `shortage_areas` (`hpsa_score`, "
+            "498 live designations in Cook County). NEVER UNION `shortage_areas` with `shortage_facilities`."
         ),
         tools=[gather_supply_evidence, *mcp_tools],
         output_key="access",
@@ -84,23 +103,27 @@ def build_adk_root_agent():
         name="trend_agent",
         model=MODEL_NAME,
         instruction=(
-            "Call `trend_summary` for Cook County (17031) on 201-week HSA respiratory data. "
-            "Label all outputs Regional HSA."
+            "Call `get_county_scale_guardrails` (if available) and `trend_summary` for Cook County (17031). "
+            "Report the 201-week multi-county HSA respiratory baseline and 12 km PM2.5 grid guardrail. "
+            "Explicitly label all outputs as Regional HSA or 12 km grid—never tract-level."
         ),
-        tools=[trend_summary, *mcp_tools],
+        tools=guardrail_tools,
         output_key="trend",
     )
 
-    # Planner (NO race inputs; uses optional {field_inputs?})
+    # Planner (NO race inputs; supports Draft 1 -> Revise -> Draft 2)
     planner_agent = LlmAgent(
         name="planner_agent",
         model=MODEL_NAME,
         instruction=(
-            "You are the Van Planner. Using {burden}, {access}, {trend}, and optional {field_inputs?}, "
-            "call `propose_two_ranked_plans` to produce Plan A (Severity-First) and Plan B (Reach-Weighted). "
-            "If {audit?} or {scale_check?} flags a rejection, revise the plan. Never use race as an input."
+            "You are the Van Planner for Maria in Cook County (17031). Using {burden}, {access}, {trend}, "
+            "and optional {field_inputs?}, produce a race-blind 4-Saturday schedule.\n"
+            "- If `propose_clinic_schedule` is available, run Draft 1 (`min_spacing_km=0.0, use_naive_incounty_distance=True`) "
+            "or revise to Draft 2 (`min_spacing_km=4.5, use_naive_incounty_distance=False`) if {audit?} returns REVISE_REQUIRED.\n"
+            "- Always also provide Plan A (Severity-First) and Plan B (Reach-Weighted) via `propose_two_ranked_plans`.\n"
+            "- Cite exact columns: `van_need_score`, `pct_uninsured_18_64`, `pct_no_vehicle`, `km_to_safety_net`, `hpsa_score`."
         ),
-        tools=[propose_two_ranked_plans],
+        tools=planner_tools,
         output_key="plan",
     )
 
@@ -110,11 +133,12 @@ def build_adk_root_agent():
         model=MODEL_NAME,
         include_contents="none",
         instruction=(
-            "You are the context-isolated Equity Auditor. You see ONLY {plan} and ACS demographics—"
-            "never the Planner's reasoning. Call `equity_audit` and flag any group with representation "
-            "ratio < 0.80 against Cook County's baseline."
+            "You are the context-isolated Equity Auditor. You see ONLY {plan} and `a4i_health.audit_demographics` "
+            "(CDC/ATSDR SVI 2022 Theme 3)—never the Planner's reasoning. Call `audit_clinic_schedule` (if available) "
+            "and `equity_audit`. Flag any demographic group with representation ratio < 0.80, any stops clustered "
+            "< 3.5 km apart, or any county-border clinic mirage (`border_clinic_closer_flag`). Output `REVISE_REQUIRED` if violated."
         ),
-        tools=[equity_audit, *mcp_tools],
+        tools=auditor_tools,
         output_key="audit",
     )
 
@@ -123,10 +147,13 @@ def build_adk_root_agent():
         name="scale_checker",
         model=MODEL_NAME,
         instruction=(
-            "You are the strict Scale Checker. Always hedge, cite exact spatial scales, and refuse any "
-            "claim finer than its source resolution (e.g., never cite 5-county HSA flu or 12 km PM2.5 "
-            "as neighborhood-level facts). Review {plan} and {trend} and report `needs_escalation` if violated."
+            "You are the strict Scale Checker. Always hedge, cite exact spatial resolution (census tract vs. "
+            "12 km PM2.5 grid vs. 5-county HSA), and refuse any claim finer than its source scale. "
+            "Report NULL `hpsa_score` as 'no active federal designation', never 'no shortage'. "
+            "Call `get_county_scale_guardrails` if available, review {plan} and {trend}, and verify distances "
+            "are labeled 'nearest federally recognized site' (upper bound)."
         ),
+        tools=guardrail_tools,
         output_key="scale_check",
     )
 
@@ -135,11 +162,13 @@ def build_adk_root_agent():
         name="communicator_agent",
         model=MODEL_NAME,
         instruction=(
-            "You are the Community Communicator. Your tone is the opposite of the Scale Checker: "
-            "warm, plain, 6th-grade reading level in English and Spanish, zero statistical jargon. "
-            "Using {plan}, {audit}, and {scale_check}, call `generate_three_approved_outputs`."
+            "You are the Community Communicator. Your prompt directly conflicts with the Scale Checker: "
+            "be warm, encouraging, 6th-grade reading level, zero statistical jargon. Use `inspect_tract_detail` "
+            "(if available) and `generate_three_approved_outputs` on {plan}, {audit}, and {scale_check}. "
+            "Generate bilingual English & Spanish materials whenever `multilingual_outreach_flag` is True, "
+            "and pick paper/in-person channels when `offline_flyer_priority_flag` or `pct_no_internet` is high."
         ),
-        tools=[generate_three_approved_outputs],
+        tools=comm_tools,
         output_key="outputs",
     )
 
@@ -157,7 +186,7 @@ def build_adk_root_agent():
         ctx.state["escalation_reason"] = escalations[0]["message"] if escalations else ""
         return Event(
             message=(
-                f"Computed Plan A & B for {req_month}. "
+                f"Computed Plan A & B from {proposal['data_source']} for {req_month}. "
                 f"Escalations: {len(escalations)} ({ctx.state['escalation_reason']})"
             )
         )
@@ -200,7 +229,8 @@ def build_adk_root_agent():
             "Invoke `plan_graph` with a JSON string like '{\"month_label\": \"January 2027\"}' to propose Plan A & B. "
             "If `needs_escalation` is true, pause and surface `escalation_reason` to Maria. "
             "If Maria shares field notes, call `apply_field_input` and ask 'Add this to the decision?' before changing anything. "
-            "When Maria approves, delegate to `communicator_agent` to generate the 3 deliverables."
+            "When Maria approves, delegate to `communicator_agent` to generate the Monthly Plan Report, "
+            "Neighborhood Outreach Kit (EN/ES), and Van Site Brief."
         ),
         tools=[plan_graph, apply_field_input, generate_three_approved_outputs],
         sub_agents=[planner_agent, communicator_agent],

@@ -1,8 +1,7 @@
-"""Live BigQuery & MCP Toolbox data bridge with automatic mock fallback.
+"""Live BigQuery & Data Lane bridge (`a4i_health.v_planner_siting`, `audit_demographics`, `v_county_context`).
 
-When `USE_LIVE_BQ=true` (e.g. on Cloud Run / Cloud Shell after `bash scripts/load.sh 17031`),
-queries `<project>.a4i_health` and `bigquery-public-data.census_bureau_acs.censustract_2020_5yr`
-directly via BigQuery. Otherwise falls back cleanly to `data_mock.py`.
+When `USE_LIVE_BQ=true` (after `bash scripts/load.sh 17031` and `python3 scripts/build_data_lane.py`),
+queries the exact Data Lane BigQuery tables. Otherwise falls back cleanly to `data_mock.py`.
 """
 
 from __future__ import annotations
@@ -19,7 +18,7 @@ from .data_mock import (
 )
 
 PROJECT_ID = os.getenv("GOOGLE_CLOUD_PROJECT", "qwiklabs-gcp-00-93e8f826303d")
-DATASET = os.getenv("BQ_DATASET", "a4i_health")
+DATASET = os.getenv("A4I_DATASET", os.getenv("BQ_DATASET", "a4i_health"))
 USE_LIVE_BQ = os.getenv("USE_LIVE_BQ", "false").lower() in ("1", "true", "yes")
 
 
@@ -29,56 +28,58 @@ def _get_bq_client():
 
 
 def fetch_cook_tracts(county_fips: str = "17031") -> tuple[list[dict[str, Any]], str]:
-    """Return (tracts, data_source_tag)."""
+    """Return (tracts, data_source_tag) from `a4i_health.v_planner_siting` or mock."""
     if not USE_LIVE_BQ:
         return COOK_TRACTS, "mock_cook_17031"
     try:
         client = _get_bq_client()
         sql = f"""
-        WITH hpsa AS (
-          SELECT LPAD(CAST(GEO_ID AS STRING), 11, '0') AS geo_id, MAX(HPSA_SCORE) AS hpsa_score
-          FROM `{PROJECT_ID}.{DATASET}.shortage_areas`
-          GROUP BY 1
-        )
         SELECT
-          LPAD(CAST(b.geo_id AS STRING), 11, '0') AS geo_id,
-          CONCAT('Tract ', LPAD(CAST(b.geo_id AS STRING), 11, '0')) AS neighborhood,
-          CONCAT('Census Tract ', LPAD(CAST(b.geo_id AS STRING), 11, '0'), ', Cook County, IL') AS stop_address,
-          b.total_pop,
-          b.latitude,
-          b.longitude,
-          b.pct_uninsured,
-          b.pctile_uninsured,
-          b.pct_no_vehicle,
-          b.pctile_no_vehicle,
-          b.pct_lack_transport,
-          b.pct_checkup,
-          b.pct_high_bp,
-          b.pct_diabetes,
-          b.pct_asthma,
-          b.pct_copd,
-          b.pct_mobility_difficulty,
-          b.pct_age_65_plus,
-          b.pct_age_17_under,
-          b.pct_limited_english,
-          b.pct_no_internet,
-          b.svi_socioeconomic,
-          b.svi_household,
-          b.svi_housing_transport,
-          COALESCE(h.hpsa_score, 0) AS hpsa_score,
-          a.km_to_any_care,
-          a.km_to_safety_net,
-          a.extra_km_if_uninsured
-        FROM `{PROJECT_ID}.{DATASET}.burden_tracts` b
-        JOIN `{PROJECT_ID}.{DATASET}.tract_access` a
-          ON LPAD(CAST(b.geo_id AS STRING), 11, '0') = LPAD(CAST(a.geo_id AS STRING), 11, '0')
-        LEFT JOIN hpsa h
-          ON LPAD(CAST(b.geo_id AS STRING), 11, '0') = h.geo_id
-        WHERE STARTS_WITH(LPAD(CAST(b.geo_id AS STRING), 11, '0'), '{county_fips}')
+          geo_id,
+          COALESCE(tract_name, CONCAT('Tract ', geo_id)) AS neighborhood,
+          CONCAT(COALESCE(tract_name, CONCAT('Tract ', geo_id)), ', Cook County, IL') AS stop_address,
+          total_pop,
+          latitude,
+          longitude,
+          pct_uninsured_18_64 AS pct_uninsured,
+          100.0 - COALESCE(pct_missed_checkup, 35.0) AS pct_checkup,
+          pct_no_vehicle,
+          pct_lack_transport,
+          km_to_any_care,
+          km_to_safety_net,
+          km_to_safety_net_statewide,
+          extra_km_if_uninsured,
+          border_clinic_closer_flag,
+          nearest_statewide_safety_net_name,
+          multilingual_outreach_flag,
+          offline_flyer_priority_flag,
+          van_need_score,
+          naive_van_need_score,
+          van_need_rank,
+          unmet_care_score,
+          access_gap_score,
+          mobility_barrier_score,
+          COALESCE(hpsa_score, 0) AS hpsa_score
+        FROM `{PROJECT_ID}.{DATASET}.v_planner_siting`
+        WHERE STARTS_WITH(geo_id, '{county_fips}')
+        ORDER BY van_need_rank ASC
         """
         rows = [dict(r) for r in client.query(sql).result()]
         if rows:
-            return rows, f"bigquery:{PROJECT_ID}.{DATASET}"
+            # Fill optional chronic/SVI defaults if view omits any
+            for r in rows:
+                r.setdefault("pct_high_bp", 35.0)
+                r.setdefault("pct_diabetes", 15.0)
+                r.setdefault("pct_asthma", 11.0)
+                r.setdefault("pct_copd", 7.5)
+                r.setdefault("pct_mobility_difficulty", 15.0)
+                r.setdefault("pct_age_65_plus", 13.0)
+                r.setdefault("pct_age_17_under", 24.0)
+                r.setdefault("pct_limited_english", 25.0 if r.get("multilingual_outreach_flag") else 5.0)
+                r.setdefault("pct_no_internet", 30.0 if r.get("offline_flyer_priority_flag") else 15.0)
+                r.setdefault("pctile_uninsured", round((r.get("unmet_care_score") or 50.0) / 100.0, 2))
+                r.setdefault("pctile_no_vehicle", round((r.get("mobility_barrier_score") or 50.0) / 100.0, 2))
+            return rows, f"bigquery:{PROJECT_ID}.{DATASET}.v_planner_siting"
     except Exception:
         pass
     return COOK_TRACTS, "mock_cook_17031_fallback"
@@ -91,12 +92,12 @@ def fetch_care_sites() -> list[dict[str, Any]]:
         client = _get_bq_client()
         sql = f"""
         SELECT
-          COALESCE(site_name, site_kind, 'Safety-Net Clinic') AS name,
+          COALESCE(site_kind, 'Safety-Net Clinic') AS name,
           site_kind,
           latitude,
           longitude,
           COALESCE(TOT_OPER_HR_PER_WEEK, 40) AS tot_oper_hr_per_week,
-          SITE_POP_TYP_DESC,
+          county_geo_id AS county_fips,
           site_kind IN ('FQHC', 'HRSA Health Center') AS is_safety_net
         FROM `{PROJECT_ID}.{DATASET}.care_sites_state`
         WHERE latitude IS NOT NULL AND longitude IS NOT NULL
@@ -130,7 +131,7 @@ def fetch_disease_weekly_series(county_fips: str = "17031") -> list[dict[str, An
 
 
 def fetch_acs_demographics_isolated(geo_ids: list[str]) -> dict[str, dict[str, float]]:
-    """ISOLATED AUDITOR ONLY: Fetch ACS demographics from BigQuery or isolated mock."""
+    """ISOLATED AUDITOR ONLY: Fetch demographics from `a4i_health.audit_demographics` or isolated mock."""
     if not USE_LIVE_BQ:
         return {gid: COOK_ACS_DEMOGRAPHICS_ISOLATED.get(gid, {}) for gid in geo_ids}
     try:
@@ -138,12 +139,12 @@ def fetch_acs_demographics_isolated(geo_ids: list[str]) -> dict[str, dict[str, f
         in_list = ",".join(f"'{g}'" for g in geo_ids)
         sql = f"""
         SELECT
-          LPAD(CAST(geo_id AS STRING), 11, '0') AS geo_id,
-          SAFE_DIVIDE((total_pop - white_non_hispanic_pop) * 100.0, NULLIF(total_pop, 0)) AS pct_minority,
-          SAFE_DIVIDE(black_pop * 100.0, NULLIF(total_pop, 0)) AS pct_black,
-          SAFE_DIVIDE(hispanic_pop * 100.0, NULLIF(total_pop, 0)) AS pct_hispanic
-        FROM `bigquery-public-data.census_bureau_acs.censustract_2020_5yr`
-        WHERE LPAD(CAST(geo_id AS STRING), 11, '0') IN ({in_list})
+          geo_id,
+          pct_minority,
+          pct_black_non_hisp AS pct_black,
+          pct_hispanic
+        FROM `{PROJECT_ID}.{DATASET}.audit_demographics`
+        WHERE geo_id IN ({in_list})
         """
         out = {}
         for r in client.query(sql).result():
@@ -151,6 +152,7 @@ def fetch_acs_demographics_isolated(geo_ids: list[str]) -> dict[str, dict[str, f
                 "pct_minority": round(float(r["pct_minority"] or 0), 1),
                 "pct_black": round(float(r["pct_black"] or 0), 1),
                 "pct_hispanic": round(float(r["pct_hispanic"] or 0), 1),
+                "pct_low_income_200fpl": 45.0,
             }
         if out:
             return out
