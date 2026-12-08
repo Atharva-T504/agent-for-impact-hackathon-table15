@@ -482,6 +482,7 @@
     }
 
     // Listeners
+    document.getElementById('month-select').addEventListener('change', fetchProposal);
     document.getElementById('propose-btn').addEventListener('click', fetchProposal);
     document.getElementById('approve-btn').addEventListener('click', approvePlan);
     document.querySelectorAll('.sample-q').forEach(b => b.addEventListener('click', () => analyzeInput(b.dataset.q)));
