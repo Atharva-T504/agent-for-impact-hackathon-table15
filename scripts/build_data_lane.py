@@ -12,6 +12,7 @@ What this script builds on top of the 8 base tables from c5_01_load_explore.ipyn
      Zero racial/ethnic columns. Enriches `burden_tracts` + `tract_access` with:
        - Cross-county-border safety-net distance (`care_sites_state`) & border mirage flag
        - Nearest safety-net clinic name, weekly operating hours (`TOT_OPER_HR_PER_WEEK`), & 5km supply depth
+       - 2 km catchment-hub reach (`catchment_2km_uninsured_pop`, `catchment_hub_score`)
        - Pre-flipped `pct_missed_checkup` (100 - pct_checkup, so higher = worse)
        - Carless x distance interaction (`carless_access_burden`), `uninsured_pop_est`, & PM2.5 tail days
        - Communication flags (`pct_limited_english`, `pct_no_internet`)
@@ -243,7 +244,7 @@ def build_planner_siting_table(bq: bigquery.Client, project: str, dataset: str) 
     sql = f"""
     CREATE OR REPLACE TABLE `{T}.planner_siting_tracts`
     OPTIONS(
-      description="PLANNER-SAFE tract siting table. Zero race/ethnicity columns. Combines CDC PLACES 2025, SVI Themes 1/2/4, in-county & statewide safety-net clinic distances, 5km supply depth, HPSA_SCORE, carless x distance interaction, and composite van_need_score."
+      description="PLANNER-SAFE tract siting table. Zero race/ethnicity columns. Combines CDC PLACES 2025, SVI Themes 1/2/4, in-county & statewide safety-net clinic distances, 5km supply depth, 2km catchment-hub reach, HPSA_SCORE, carless x distance interaction, and composite van_need_score."
     ) AS
     WITH tracts AS (
       SELECT
@@ -344,6 +345,20 @@ def build_planner_siting_table(bq: bigquery.Client, project: str, dataset: str) 
        AND ST_DISTANCE(t.pt, ST_GEOGPOINT(s.longitude, s.latitude)) <= 5000
       GROUP BY t.geo_id
     ),
+    catchment_2km AS (
+      -- Point 1: 2 km walking/short-bus catchment coverage around each candidate hub
+      SELECT
+        t1.geo_id,
+        COUNT(t2.geo_id) AS catchment_2km_tracts,
+        COALESCE(SUM(t2.total_pop), 0) AS catchment_2km_pop,
+        COALESCE(SUM(t2.uninsured_pop_est), 0) AS catchment_2km_uninsured_pop,
+        COALESCE(SUM(ROUND(t2.total_pop * (COALESCE(t2.pct_no_vehicle, 0) / 100.0), 0)), 0) AS catchment_2km_carless_pop
+      FROM tracts t1
+      LEFT JOIN tracts t2
+        ON ST_DISTANCE(t1.pt, t2.pt) <= 2000
+       AND COALESCE(t2.total_pop, 0) >= 250
+      GROUP BY t1.geo_id
+    ),
     hpsa_tract AS (
       -- Aggregate before joining so tracts in >1 HPSA designation never duplicate rows.
       -- Keep only 11-char tract-level GEO_IDs; never UNION with shortage_facilities.
@@ -375,6 +390,10 @@ def build_planner_siting_table(bq: bigquery.Client, project: str, dataset: str) 
         COALESCE(sw.nearest_statewide.hours_wk, ic.nearest_in_county.hours_wk) AS nearest_safety_net_hours_wk,
         sup.safety_net_sites_5km,
         sup.safety_net_hours_5km,
+        c2.catchment_2km_tracts,
+        c2.catchment_2km_pop,
+        c2.catchment_2km_uninsured_pop,
+        c2.catchment_2km_carless_pop,
         -- Multiplicative interaction: carless households x statewide safety-net distance
         ROUND(
           COALESCE(sw.nearest_statewide.km, a.km_to_safety_net) * (t.pct_no_vehicle / 100.0),
@@ -409,12 +428,14 @@ def build_planner_siting_table(bq: bigquery.Client, project: str, dataset: str) 
         IF(t.pct_lack_transport IS NULL, NULL,
            ROUND(100.0 * PERCENT_RANK() OVER (PARTITION BY IF(t.pct_lack_transport IS NULL, 0, 1) ORDER BY t.pct_lack_transport), 1)) AS pr_lack_transport,
         IF(t.pct_mobility_difficulty IS NULL, NULL,
-           ROUND(100.0 * PERCENT_RANK() OVER (PARTITION BY IF(t.pct_mobility_difficulty IS NULL, 0, 1) ORDER BY t.pct_mobility_difficulty), 1)) AS pr_mobility
+           ROUND(100.0 * PERCENT_RANK() OVER (PARTITION BY IF(t.pct_mobility_difficulty IS NULL, 0, 1) ORDER BY t.pct_mobility_difficulty), 1)) AS pr_mobility,
+        ROUND(100.0 * PERCENT_RANK() OVER (ORDER BY COALESCE(c2.catchment_2km_uninsured_pop, 0)), 1) AS pr_catchment_uninsured
       FROM tracts t
       LEFT JOIN `{T}.tract_access` a USING (geo_id)
       LEFT JOIN in_county_sn ic USING (geo_id)
       LEFT JOIN statewide_sn sw USING (geo_id)
       LEFT JOIN supply_5km sup USING (geo_id)
+      LEFT JOIN catchment_2km c2 USING (geo_id)
       LEFT JOIN hpsa_tract h USING (geo_id)
       CROSS JOIN hpsa_county_flag hf
     ),
@@ -450,34 +471,42 @@ def build_planner_siting_table(bq: bigquery.Client, project: str, dataset: str) 
           ELSE ROUND(0.45 * COALESCE(pr_carless_access, 0) + 0.35 * COALESCE(pr_no_vehicle, 0) + 0.20 * COALESCE(pr_mobility, 0), 1)
         END AS mobility_barrier_score
       FROM with_interaction j
+    ),
+    final_scores AS (
+      SELECT
+        s.*,
+        -- Headline "Needs the Van" Composite Score (0-100) for residential tracts (>= 250 residents)
+        CASE
+          WHEN COALESCE(s.total_pop, 0) < 250 THEN 0.0
+          ELSE ROUND(0.40 * s.unmet_care_score + 0.35 * s.access_gap_score + 0.25 * s.mobility_barrier_score, 1)
+        END AS van_need_score,
+        -- Naive score without cross-border clinic check (for Draft 1 vs Draft 2 comparison)
+        CASE
+          WHEN COALESCE(s.total_pop, 0) < 250 THEN 0.0
+          ELSE ROUND(0.40 * s.unmet_care_score + 0.35 * s.naive_incounty_access_score + 0.25 * s.mobility_barrier_score, 1)
+        END AS naive_van_need_score
+      FROM scored s
     )
     SELECT
-      s.*,
-      -- Headline "Needs the Van" Composite Score (0-100) for residential tracts (>= 250 residents)
+      f.*,
+      -- Point 1: Catchment-Hub Score blending tract urgency (75%) + 2 km neighborhood uninsured reach (25%)
       CASE
-        WHEN COALESCE(s.total_pop, 0) < 250 THEN 0.0
-        ELSE ROUND(0.40 * s.unmet_care_score + 0.35 * s.access_gap_score + 0.25 * s.mobility_barrier_score, 1)
-      END AS van_need_score,
-      -- Naive score without cross-border clinic check (for Draft 1 vs Draft 2 comparison)
-      CASE
-        WHEN COALESCE(s.total_pop, 0) < 250 THEN 0.0
-        ELSE ROUND(0.40 * s.unmet_care_score + 0.35 * s.naive_incounty_access_score + 0.25 * s.mobility_barrier_score, 1)
-      END AS naive_van_need_score,
+        WHEN COALESCE(f.total_pop, 0) < 250 THEN 0.0
+        ELSE ROUND(0.75 * f.van_need_score + 0.25 * COALESCE(f.pr_catchment_uninsured, 0), 1)
+      END AS catchment_hub_score,
       ROW_NUMBER() OVER (
         ORDER BY
-          CASE WHEN COALESCE(s.total_pop, 0) < 250 THEN 0.0
-               ELSE ROUND(0.40 * s.unmet_care_score + 0.35 * s.access_gap_score + 0.25 * s.mobility_barrier_score, 1)
-          END DESC,
-          COALESCE(s.hpsa_score, 0) DESC,
-          s.total_pop DESC
+          f.van_need_score DESC,
+          COALESCE(f.hpsa_score, 0) DESC,
+          f.total_pop DESC
       ) AS van_need_rank,
       -- Actionable Outreach / Flyer flags for Agent 3 (Explanation Agent)
-      COALESCE(s.pct_limited_english, 0) >= 5.0 AS multilingual_outreach_flag,
-      COALESCE(s.pct_no_internet, 0) >= 12.0 AS offline_flyer_priority_flag,
+      COALESCE(f.pct_limited_english, 0) >= 5.0 AS multilingual_outreach_flag,
+      COALESCE(f.pct_no_internet, 0) >= 12.0 AS offline_flyer_priority_flag,
       -- Explicit Scale & Provenance Metadata
       'Census tract (~4,000 people) — CDC PLACES 2025 modeled prevalence & CDC SVI 2022 ACS 5-yr estimates' AS health_burden_resolution,
       'Straight-line ST_DISTANCE (km) from tract centroid to federally recognized CMS/HRSA facility point (upper bound; excludes non-federal free/county clinics & pharmacies)' AS access_distance_resolution
-    FROM scored s
+    FROM final_scores f
     """
     bq.query(sql).result()
     bq.query(
@@ -659,10 +688,10 @@ def validate_and_preview(bq: bigquery.Client, project: str, dataset: str) -> Non
         tract_name,
         total_pop,
         ROUND(van_need_score, 1) AS score,
+        ROUND(catchment_hub_score, 1) AS hub_score,
+        CAST(catchment_2km_uninsured_pop AS INT64) AS unins_2km,
         ROUND(pct_uninsured_18_64, 1) AS unins_18_64,
-        ROUND(pct_missed_checkup, 1) AS no_checkup,
         ROUND(pct_no_vehicle, 1) AS no_veh,
-        km_to_safety_net AS km_sn_cnty,
         km_to_safety_net_statewide AS km_sn_state,
         border_clinic_closer_flag AS border_flag
       FROM `{T}.planner_siting_tracts`
@@ -699,6 +728,8 @@ def validate_and_preview(bq: bigquery.Client, project: str, dataset: str) -> Non
         print(f"  -> Auditor verdict: {audit1['audit_verdict']} | Issues: {audit1['issues_found']}")
         print(f"Draft 2 (border-corrected, >=4.5km spacing): {d2_ids}")
         print(f"  -> Auditor verdict: {audit2['audit_verdict']}")
+        if draft2.get("statistical_tie_warnings"):
+            print(f"  -> Uncertainty / Tie Warnings: {draft2['statistical_tie_warnings']}")
         print("  -> Draft 2 Equity Comparison (Selected Stops vs County Baseline):")
         for k, v in audit2["demographic_comparison"].items():
             print(f"       {k:<26}: Plan={v['selected_stops_pop_weighted_pct']}%  vs  County={v['county_pop_weighted_pct']}%  (ratio {v['parity_ratio']}x)")
