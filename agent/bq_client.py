@@ -21,6 +21,25 @@ PROJECT_ID = os.getenv("GOOGLE_CLOUD_PROJECT", "qwiklabs-gcp-00-93e8f826303d")
 DATASET = os.getenv("A4I_DATASET", os.getenv("BQ_DATASET", "a4i_health"))
 USE_LIVE_BQ = os.getenv("USE_LIVE_BQ", "false").lower() in ("1", "true", "yes")
 
+# Human-readable Cook County / Chicago Community Area labels for top tracts
+COOK_TRACT_LABELS = {
+    "17031400800": "Washington Park",
+    "17031834600": "Greater Grand Crossing",
+    "17031431302": "South Shore",
+    "17031431301": "South Shore",
+    "17031838800": "West Elsdon / Gage Park",
+    "17031671100": "West Englewood",
+    "17031510300": "South Deering",
+    "17031813301": "Cicero",
+    "17031843900": "Pilsen",
+    "17031840700": "Little Village",
+    "17031681100": "Englewood",
+    "17031540101": "Riverdale / Altgeld Gardens",
+    "17031826800": "Ford Heights",
+    "17031251800": "Austin",
+    "17031140400": "Albany Park",
+}
+
 
 def _get_bq_client():
     from google.cloud import bigquery
@@ -66,8 +85,18 @@ def fetch_cook_tracts(county_fips: str = "17031") -> tuple[list[dict[str, Any]],
         """
         rows = [dict(r) for r in client.query(sql).result()]
         if rows:
-            # Fill optional chronic/SVI defaults if view omits any
+            # Fill optional chronic/SVI defaults and enrich tract labels with neighborhood + coords
             for r in rows:
+                gid = r["geo_id"]
+                tname = r.get("neighborhood") or f"Tract {gid}"
+                area = COOK_TRACT_LABELS.get(gid)
+                if area:
+                    r["neighborhood"] = f"{area} ({tname})"
+                else:
+                    r["neighborhood"] = tname
+                lat = float(r.get("latitude") or 0)
+                lon = float(r.get("longitude") or 0)
+                r["stop_address"] = f"{r['neighborhood']} · ({lat:.4f}, {lon:.4f}), Cook County, IL"
                 r.setdefault("pct_high_bp", 35.0)
                 r.setdefault("pct_diabetes", 15.0)
                 r.setdefault("pct_asthma", 11.0)
