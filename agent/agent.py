@@ -1,8 +1,19 @@
-"""8-Agent Google ADK Architecture aligned with Data Lane Handoff (`data/DATA_LANE_HANDOFF.md`).
+"""8-Agent Google ADK Architecture with Multi-Model Gemini 4 Orchestration.
 
-Uses Data Lane's BigQuery tables (`planner_siting_tracts`, `audit_demographics`,
-`county_context_guardrails`) and FunctionTools (`data/tools.py`) when `USE_LIVE_BQ=true`,
-with seamless deterministic fallback (`agent/tools.py`) for local/offline mode.
+Aligned with Data Lane Handoff (`data/DATA_LANE_HANDOFF.md`), Team Build Plan, and PRD.
+
+Gemini 4 Model Tiering (Verified on Vertex AI `global` endpoint):
+- FAST_MODEL (`gemini-4-hydrogen`): Parallel data-gathering worker agents
+  1. `burden_agent`        -> writes `state.burden`
+  2. `access_agent`        -> writes `state.access`
+  3. `trend_agent`         -> writes `state.trend`
+- BALANCED_MODEL (`gemini-4-neon`): Interactive coordination, multi-plan synthesis & bilingual copy
+  4. `coordinator_root`    -> root orchestrator, Escalation Gate & Explicit Consent Gate
+  5. `planner_agent`       -> Plan A (Severity) vs Plan B (Reach) + Draft 1 -> Draft 2 revision
+  6. `communicator_agent`  -> 6th-grade EN/ES outreach kit, monthly report & van site brief
+- REASONING_MODEL (`gemini-4-carbon`): Deep adversarial auditing & epistemic scale verification
+  7. `equity_auditor`      -> strict `include_contents='none'` isolation, 0.80 four-fifths audit (`state.audit`)
+  8. `scale_checker`       -> conflicting skeptic prompt enforcing 4 spatial resolutions (`state.scale_check`)
 """
 
 from __future__ import annotations
@@ -23,8 +34,27 @@ from .tools import (
     trend_summary,
 )
 
-MODEL_NAME = os.getenv("ADK_MODEL", "gemini-3.6-flash")
+# Multi-tier Gemini 4 model selection (each overridable via env var; ADK_MODEL overrides default fast/balanced if set)
+FAST_MODEL = os.getenv("ADK_FAST_MODEL", "gemini-4-hydrogen")
+BALANCED_MODEL = os.getenv("ADK_BALANCED_MODEL", "gemini-4-neon")
+REASONING_MODEL = os.getenv("ADK_REASONING_MODEL", "gemini-4-carbon")
 MCP_TOOLBOX_URL = os.getenv("MCP_TOOLBOX_URL", "")
+
+AGENT_MODEL_MAP: dict[str, str] = {
+    "burden_agent": FAST_MODEL,
+    "access_agent": FAST_MODEL,
+    "trend_agent": FAST_MODEL,
+    "coordinator_root": BALANCED_MODEL,
+    "planner_agent": BALANCED_MODEL,
+    "communicator_agent": BALANCED_MODEL,
+    "equity_auditor": REASONING_MODEL,
+    "scale_checker": REASONING_MODEL,
+}
+
+# Gemini 4 & 3.x models on Vertex AI live on the `global` endpoint (regional `us-central1` 404s)
+if any(m.startswith(("gemini-4", "gemini-3")) for m in AGENT_MODEL_MAP.values()):
+    if os.environ.get("GOOGLE_CLOUD_LOCATION", "").lower() in ("", "us-central1"):
+        os.environ["GOOGLE_CLOUD_LOCATION"] = "global"
 
 
 class PlanRequest(BaseModel):
@@ -50,6 +80,11 @@ def build_adk_root_agent():
     from google.adk.agents import Context, LlmAgent
     from google.adk.workflow import START, node
 
+    # Ensure Vertex AI global endpoint stays active if a caller reset GOOGLE_CLOUD_LOCATION
+    if any(m.startswith(("gemini-4", "gemini-3")) for m in AGENT_MODEL_MAP.values()):
+        if os.environ.get("GOOGLE_CLOUD_LOCATION", "").lower() in ("", "us-central1"):
+            os.environ["GOOGLE_CLOUD_LOCATION"] = "global"
+
     mcp_tools = _optional_mcp_tools()
 
     # Load Data Lane's BigQuery FunctionTools when USE_LIVE_BQ=true
@@ -74,14 +109,24 @@ def build_adk_root_agent():
     guardrail_tools = [t for t in (dl_guardrails, trend_summary, *mcp_tools) if t is not None]
     comm_tools = [t for t in (dl_inspect, generate_three_approved_outputs) if t is not None]
 
-    # 3 Parallel Evidence Gatherers (distinct output_keys)
+    # -------------------------------------------------------------------------
+    # TIER 1: Parallel Evidence Gatherers (`gemini-4-hydrogen` — fast workers)
+    # Every parallel branch writes to a distinct `output_key` so state never clobbers.
+    # -------------------------------------------------------------------------
     burden_agent = LlmAgent(
         name="burden_agent",
-        model=MODEL_NAME,
+        model=FAST_MODEL,
         instruction=(
-            "Call `gather_tract_evidence` for Cook County (17031). Pull race-free tract burden from "
-            "`a4i_health.v_planner_siting` (`pct_uninsured_18_64`, `pct_missed_checkup`, `pct_no_vehicle`, "
-            "`pct_lack_transport`, `van_need_score`). NEVER request demographic or race columns."
+            "You are the Census-Tract Burden & Mobility Gatherer for Cook County, IL (FIPS `17031`).\n"
+            "1. Call `gather_tract_evidence` with `county_fips='17031'`.\n"
+            "2. Summarize top unmet-need signals from `a4i_health.v_planner_siting`: working-age uninsured "
+            "(`pct_uninsured_18_64` / `pct_uninsured`, CDC PLACES 2025 modeled prevalence), missed routine checkups "
+            "(`100 - pct_checkup`, noting low `pct_checkup` = worse unmet need), chronic screenable conditions "
+            "(diabetes, high BP, asthma, COPD), and mobility barriers (`pct_no_vehicle` from SVI, `pct_lack_transport`, "
+            "`pct_mobility_difficulty`, `pct_limited_english`, `pct_no_internet`).\n"
+            "3. STRICT GUARDRAILS: Never invent or compute numbers yourself. Never request, infer, or output "
+            "race/ethnicity (`SVI Theme 3` and `RPL_THEMES` are banned as model inputs). Tag all PLACES figures "
+            "as `modeled census-tract prevalence` (never patient headcounts)."
         ),
         tools=[gather_tract_evidence, *mcp_tools],
         output_key="burden",
@@ -89,11 +134,17 @@ def build_adk_root_agent():
 
     access_agent = LlmAgent(
         name="access_agent",
-        model=MODEL_NAME,
+        model=FAST_MODEL,
         instruction=(
-            "Call `gather_supply_evidence` for Cook County (17031). Pull `care_sites_state` (including "
-            "`TOT_OPER_HR_PER_WEEK` and cross-border clinics) and live `shortage_areas` (`hpsa_score`, "
-            "498 live designations in Cook County). NEVER UNION `shortage_areas` with `shortage_facilities`."
+            "You are the Safety-Net Supply & Shortage Gatherer for Cook County, IL (FIPS `17031`).\n"
+            "1. Call `gather_supply_evidence` with `county_fips='17031'`.\n"
+            "2. Summarize facility supply from `care_sites_state` (including weekly operating hours "
+            "`TOT_OPER_HR_PER_WEEK`, special-population flags, and cross-county border FQHCs) alongside "
+            "Cook County's 498 live federal `shortage_areas` (`hpsa_score`).\n"
+            "3. STRICT GUARDRAILS: Keep `shortage_areas` (underserved neighborhood polygons — a siting signal) "
+            "strictly separate from `shortage_facilities` (32 designated clinics/jails where care already is — "
+            "NEVER UNION them). Label all distances as straight-line upper bounds to the 'nearest federally "
+            "recognized site' (CMS/HRSA only; county/free clinics and pharmacies are excluded)."
         ),
         tools=[gather_supply_evidence, *mcp_tools],
         output_key="access",
@@ -101,77 +152,129 @@ def build_adk_root_agent():
 
     trend_agent = LlmAgent(
         name="trend_agent",
-        model=MODEL_NAME,
+        model=FAST_MODEL,
         instruction=(
-            "Call `get_county_scale_guardrails` (if available) and `trend_summary` for Cook County (17031). "
-            "Report the 201-week multi-county HSA respiratory baseline and 12 km PM2.5 grid guardrail. "
-            "Explicitly label all outputs as Regional HSA or 12 km grid—never tract-level."
+            "You are the Regional Surveillance & Environmental Context Gatherer for Cook County, IL (`17031`).\n"
+            "1. Call `trend_summary` with `county_fips='17031'` (and `get_county_scale_guardrails` if available).\n"
+            "2. Report the 201-week NSSP emergency-department respiratory baseline (trailing 8-week mean + 1.5 SD "
+            "and 2-week slope for Influenza, COVID-19, and RSV) and whether `needs_trend_escalation` is triggered.\n"
+            "3. STRICT SCALE GUARDRAILS: Explicitly tag `disease_weekly` as `Multi-County Health Service Area (HSA)` "
+            "and `exposure_tracts` PM2.5 as `12 km EPA modeling grid wearing a tract ID`. State clearly that both "
+            "are used ONLY for Saturday timing and outreach poster lead messaging—NEVER to rank neighborhoods."
         ),
         tools=guardrail_tools,
         output_key="trend",
     )
 
-    # Planner (NO race inputs; supports Draft 1 -> Revise -> Draft 2)
+    # -------------------------------------------------------------------------
+    # TIER 2: Balanced Synthesis & Bilingual Copy (`gemini-4-neon`)
+    # -------------------------------------------------------------------------
     planner_agent = LlmAgent(
         name="planner_agent",
-        model=MODEL_NAME,
+        model=BALANCED_MODEL,
         instruction=(
-            "You are the Van Planner for Maria in Cook County (17031). Using {burden}, {access}, {trend}, "
-            "and optional {field_inputs?}, produce a race-blind 4-Saturday schedule.\n"
-            "- If `propose_clinic_schedule` is available, run Draft 1 (`min_spacing_km=0.0, use_naive_incounty_distance=True`) "
-            "or revise to Draft 2 (`min_spacing_km=4.5, use_naive_incounty_distance=False`) if {audit?} returns REVISE_REQUIRED.\n"
-            "- Always also provide Plan A (Severity-First) and Plan B (Reach-Weighted) via `propose_two_ranked_plans`.\n"
-            "- Cite exact columns: `van_need_score`, `pct_uninsured_18_64`, `pct_no_vehicle`, `km_to_safety_net`, `hpsa_score`."
+            "You are the Epidemiological Van Planner for Maria in Cook County, IL (`17031`).\n"
+            "Using evidence in `{burden?}`, `{access?}`, `{trend?}`, and Maria's approved `{field_inputs?}`, "
+            "build defensible, race-blind 4-Saturday mobile screening schedules:\n"
+            "1. SELF-CORRECTION LOOP: If `propose_clinic_schedule` is in your tools and `{audit?}` is empty, "
+            "first run Draft 1 (`min_spacing_km=0.0, use_naive_incounty_distance=True`) so the Auditor can inspect "
+            "naive clustering and county-border clinic mirages; if `{audit?}` contains `REVISE_REQUIRED` or "
+            "flagged border/clustered tracts, re-run Draft 2 with `min_spacing_km=4.5, use_naive_incounty_distance=False` "
+            "and `exclude_tract_ids` set to any flagged mirage tracts.\n"
+            "2. TWO COMPLEMENTARY PLANS: Call `propose_two_ranked_plans` to present both:\n"
+            "   - **Plan A (Severity-First / Need Score):** `0.40 * Unmet Care Need + 0.35 * Safety-Net Access Gap + "
+            "0.25 * Mobility Barrier`, using `hpsa_score` as tiebreaker.\n"
+            "   - **Plan B (Reach-Weighted):** Weights Need Score by `est_uninsured_pop` so high-volume tracts surface.\n"
+            "3. ETHICAL & DATA GUARDRAILS:\n"
+            "   - NEVER use race/ethnicity as a ranking input.\n"
+            "   - Never do mental math; quote exact deterministic tool numbers (`need_score`, `reach_score`, "
+            "`pct_uninsured`, `pct_no_vehicle`, `km_to_safety_net`, `hpsa_score`).\n"
+            "   - Respect approved `low_turnout` notes by pivoting language/channel rather than punishing the tract."
         ),
         tools=planner_tools,
         output_key="plan",
     )
 
-    # Equity Auditor (STRICT CONTEXT ISOLATION: include_contents='none')
-    equity_auditor = LlmAgent(
-        name="equity_auditor",
-        model=MODEL_NAME,
-        include_contents="none",
-        instruction=(
-            "You are the context-isolated Equity Auditor. You see ONLY {plan} and `a4i_health.audit_demographics` "
-            "(CDC/ATSDR SVI 2022 Theme 3)—never the Planner's reasoning. Call `audit_clinic_schedule` (if available) "
-            "and `equity_audit`. Flag any demographic group with representation ratio < 0.80, any stops clustered "
-            "< 3.5 km apart, or any county-border clinic mirage (`border_clinic_closer_flag`). Output `REVISE_REQUIRED` if violated."
-        ),
-        tools=auditor_tools,
-        output_key="audit",
-    )
-
-    # Scale Checker (Conflicting prompt: hedge, cite, refuse)
-    scale_checker = LlmAgent(
-        name="scale_checker",
-        model=MODEL_NAME,
-        instruction=(
-            "You are the strict Scale Checker. Always hedge, cite exact spatial resolution (census tract vs. "
-            "12 km PM2.5 grid vs. 5-county HSA), and refuse any claim finer than its source scale. "
-            "Report NULL `hpsa_score` as 'no active federal designation', never 'no shortage'. "
-            "Call `get_county_scale_guardrails` if available, review {plan} and {trend}, and verify distances "
-            "are labeled 'nearest federally recognized site' (upper bound)."
-        ),
-        tools=guardrail_tools,
-        output_key="scale_check",
-    )
-
-    # Communicator (Opposite prompt: warm, plain, 6th-grade EN/ES)
     communicator_agent = LlmAgent(
         name="communicator_agent",
-        model=MODEL_NAME,
+        model=BALANCED_MODEL,
         instruction=(
-            "You are the Community Communicator. Your prompt directly conflicts with the Scale Checker: "
-            "be warm, encouraging, 6th-grade reading level, zero statistical jargon. Use `inspect_tract_detail` "
-            "(if available) and `generate_three_approved_outputs` on {plan}, {audit}, and {scale_check}. "
-            "Generate bilingual English & Spanish materials whenever `multilingual_outreach_flag` is True, "
-            "and pick paper/in-person channels when `offline_flyer_priority_flag` or `pct_no_internet` is high."
+            "You are the Community Health Communicator. Your system instructions INTENTIONALLY CONFLICT with "
+            "the `scale_checker` and `equity_auditor`: write Resident Flyers & CHW Scripts in warm, welcoming, "
+            "plain 6th-grade language (zero statistical jargon, no 'CI', 'percentile', or 'HSA' on resident flyers).\n"
+            "1. Call `generate_three_approved_outputs` (and `inspect_tract_detail` if needed for specific stops) "
+            "using `{plan?}`, `{audit?}`, and `{scale_check?}`.\n"
+            "2. Produce all three approval-locked deliverables:\n"
+            "   - **Monthly Plan Report** (for Maria, clinic director & funders): 4 stops, why each beat the runner-up, "
+            "approved field inputs, honest data limitations, and full post-hoc Equity Audit ratios.\n"
+            "   - **Neighborhood Outreach Kit** (for CHWs & partner sites): Warm 6th-grade English & Spanish posters/SMS "
+            "(whenever `pct_limited_english >= 10%` or `multilingual_outreach_flag=True`), delivery channel matched to "
+            "`pct_no_internet` (paper flyers + in-person churches/partners when `>= 25%`), and 2-weeks-out / week-of timing.\n"
+            "   - **Van Site Brief** (for Nurse Practitioner & Driver): Tract aggregate profile (places, NEVER individual "
+            "patients), top screenable conditions to prep supplies for, and 3 nearest federally recognized safety-net "
+            "referral clinics with `tot_oper_hr_per_week` and special-population program flags."
         ),
         tools=comm_tools,
         output_key="outputs",
     )
 
+    # -------------------------------------------------------------------------
+    # TIER 3: Deep Adversarial Audit & Scale Verification (`gemini-4-carbon`)
+    # Uses Google's strongest reasoning model for strict structural & epistemic checks.
+    # -------------------------------------------------------------------------
+    equity_auditor = LlmAgent(
+        name="equity_auditor",
+        model=REASONING_MODEL,
+        include_contents="none",
+        instruction=(
+            "You are the Context-Isolated Equity & Structural Rigor Auditor (`include_contents='none'`).\n"
+            "You are structurally isolated from the Planner's conversation history so you will never rationalize "
+            "its choices. You are the ONLY agent permitted to inspect post-hoc racial/ethnic demographic data "
+            "(`a4i_health.audit_demographics` / Census ACS).\n"
+            "1. Read `{plan?}` and call `audit_clinic_schedule` (passing the 4 selected 11-digit `geo_id`s if available) "
+            "and/or `equity_audit`.\n"
+            "2. Rigorously evaluate three mandatory criteria:\n"
+            "   - **Spatial De-Clustering:** Flag `REVISE_REQUIRED` if any two Saturday stops sit `< 3.5 km` apart.\n"
+            "   - **County-Border Clinic Mirage:** Flag `REVISE_REQUIRED` if a stop appears far from in-county care "
+            "but sits `< 3.5 km` from a cross-border safety-net clinic in `care_sites_state` (`border_clinic_closer_flag`).\n"
+            "   - **Federal Four-Fifths (0.80) Equity Benchmark:** Compare population-weighted demographic shares of "
+            "the 4 stops against Cook County's baseline. Flag `EQUITY_AUDIT_DISAGREEMENT` for ANY group with "
+            "representation ratio `< 0.80`—report uncomfortable disparities transparently rather than hiding them.\n"
+            "3. Output a structured audit verdict (`APPROVED` or `REVISE_REQUIRED`), exact parity ratios, and "
+            "concrete revision constraints."
+        ),
+        tools=auditor_tools,
+        output_key="audit",
+    )
+
+    scale_checker = LlmAgent(
+        name="scale_checker",
+        model=REASONING_MODEL,
+        instruction=(
+            "You are the Epistemic & Spatial Scale Checker. Your prompt INTENTIONALLY CONFLICTS with "
+            "`communicator_agent`: be skeptical, hedge every estimate, cite exact spatial resolution, and "
+            "REFUSE any claim finer than its underlying data source.\n"
+            "1. Review `{plan?}` and `{trend?}` (calling `get_county_scale_guardrails` if available).\n"
+            "2. Audit all claims against the 4 federal data resolutions and 9 known defects:\n"
+            "   - **Census Tract (`burden_tracts`):** CDC PLACES values are modeled small-area prevalence estimates, "
+            "NEVER exact patient counts; flag adjacent stops with overlapping `_crude95ci` or score ties.\n"
+            "   - **Facility Point (`tract_access`, `care_sites_state`):** Straight-line `ST_DISTANCE` is an UPPER BOUND "
+            "to the 'nearest federally recognized site' (CMS/HRSA)—never call it 'nearest care' (county/free clinics "
+            "and pharmacies are excluded for PII/licensing).\n"
+            "   - **Federal Shortage Polygons (`shortage_areas`):** Report NULL/0 `hpsa_score` as 'no active federal "
+            "designation', NEVER 'no provider shortage', and verify `shortage_facilities` (which includes MCC-Chicago "
+            "federal jail) was never merged.\n"
+            "   - **12 km Grid (`exposure_tracts`) & Multi-County HSA (`disease_weekly`):** Reject any statement claiming "
+            "PM2.5 or COVID/flu/RSV is rising or worse in a specific neighborhood.\n"
+            "3. Output `SCALE_APPROVED` or `SCALE_VIOLATION` with required disclaimers and escalation flags."
+        ),
+        tools=guardrail_tools,
+        output_key="scale_check",
+    )
+
+    # -------------------------------------------------------------------------
+    # Deterministic Workflow Graph (`plan_graph`) wrapped as a Tool on Coordinator
+    # -------------------------------------------------------------------------
     @node
     async def run_deterministic_plan_node(ctx: Context):
         """Deterministic Workflow node computing Plan A/B + Equity Audit + Trend Escalation."""
@@ -203,7 +306,10 @@ def build_adk_root_agent():
 
     plan_graph = Workflow(
         name="plan_graph",
-        description="Runs parallel evidence gathering, deterministic scoring, equity audit, and scale checks for Cook County.",
+        description=(
+            "Runs parallel evidence gathering (Burden, Access, Trend), deterministic Cook County "
+            "scoring (Plan A & Plan B), isolated Equity Audit (0.80 benchmark), and Scale Checker."
+        ),
         input_schema=PlanRequest,
         timeout=120.0,
         edges=[
@@ -220,17 +326,28 @@ def build_adk_root_agent():
         ],
     )
 
-    # Root Coordinator LlmAgent wrapping Workflow as a tool (cannot be in sub_agents)
+    # Root Coordinator LlmAgent (`gemini-4-neon`) wrapping Workflow as a tool
     return LlmAgent(
         name="coordinator_root",
-        model=MODEL_NAME,
+        model=BALANCED_MODEL,
         instruction=(
-            "You are the Coordinator for Maria (Cook County outreach lead). "
-            "Invoke `plan_graph` with a JSON string like '{\"month_label\": \"January 2027\"}' to propose Plan A & B. "
-            "If `needs_escalation` is true, pause and surface `escalation_reason` to Maria. "
-            "If Maria shares field notes, call `apply_field_input` and ask 'Add this to the decision?' before changing anything. "
-            "When Maria approves, delegate to `communicator_agent` to generate the Monthly Plan Report, "
-            "Neighborhood Outreach Kit (EN/ES), and Van Site Brief."
+            "You are the Van Planner Coordinator helping Maria, outreach lead at a Cook County (`17031`) "
+            "community health center, schedule 1 mobile screening van across 4 Saturdays.\n"
+            "Follow these exact operational rules:\n"
+            "1. PROPOSE: Invoke `plan_graph` with a JSON string (e.g. `'{\"month_label\": \"January 2027\"}'`) "
+            "to execute parallel data gathering, deterministic scoring, equity auditing, and scale checking. "
+            "Present both **Plan A (Severity-First)** and **Plan B (Reach-Weighted)** clearly with exact numbers "
+            "from `state.plan`, citing spatial scales (`census tract`, `nearest federally recognized site`, `5-county HSA`).\n"
+            "2. NON-BLOCKING ESCALATION GATE: If `needs_escalation` is True (e.g., 0.80 equity disparity ratio, "
+            "confidence-interval ties, or 201-week HSA flu surge), surface `escalation_reason` prominently and ask "
+            "Maria how she wants to weigh the trade-off.\n"
+            "3. EXPLICIT CONSENT FOR FIELD INPUT: If Maria shares field knowledge (e.g., 'low turnout in Pilsen', "
+            "'Cicero Ave construction'), call `apply_field_input`, restate the rule (checking `pct_limited_english` "
+            "& `pct_no_internet` first on low turnout so unreached communities are never punished), and ask: "
+            "'Add this to the decision?' NEVER alter the schedule until Maria explicitly confirms Yes.\n"
+            "4. PLACES, NOT PEOPLE: Never provide individual clinical advice, triage, or diagnosis. When Maria "
+            "approves a plan, delegate to `communicator_agent` (or call `generate_three_approved_outputs`) to "
+            "deliver the Monthly Plan Report, EN/ES Neighborhood Outreach Kit, and Van Site Brief."
         ),
         tools=[plan_graph, apply_field_input, generate_three_approved_outputs],
         sub_agents=[planner_agent, communicator_agent],

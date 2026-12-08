@@ -10,7 +10,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from pydantic import BaseModel
 
-from .agent import build_adk_root_agent
+from .agent import AGENT_MODEL_MAP, build_adk_root_agent
 from .bq_client import USE_LIVE_BQ
 from .tools import (
     apply_field_input,
@@ -51,7 +51,12 @@ class AdkRunRequest(BaseModel):
 
 @app.get("/api/health")
 def health():
-    return {"status": "ok", "county": "Cook, IL (17031)", "live_bigquery": USE_LIVE_BQ}
+    return {
+        "status": "ok",
+        "county": "Cook, IL (17031)",
+        "live_bigquery": USE_LIVE_BQ,
+        "agent_models": AGENT_MODEL_MAP,
+    }
 
 
 @app.post("/api/propose")
@@ -118,6 +123,7 @@ async def run_live_adk(req: AdkRunRequest):
             if parts_text or tool_calls:
                 events_out.append({
                     "author": event.author,
+                    "model": AGENT_MODEL_MAP.get(event.author, "deterministic_workflow_node"),
                     "tools": tool_calls,
                     "text": "\n".join(parts_text),
                 })
@@ -131,6 +137,7 @@ async def run_live_adk(req: AdkRunRequest):
 
         return {
             "status": "ok",
+            "agent_models": AGENT_MODEL_MAP,
             "events": events_out,
             "session_state_keys": state_keys,
         }

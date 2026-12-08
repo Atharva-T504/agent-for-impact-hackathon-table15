@@ -7,7 +7,9 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     PORT=8080 \
     GOOGLE_GENAI_USE_VERTEXAI=TRUE \
     GOOGLE_CLOUD_LOCATION=global \
-    ADK_MODEL=gemini-3.6-flash
+    ADK_FAST_MODEL=gemini-4-hydrogen \
+    ADK_BALANCED_MODEL=gemini-4-neon \
+    ADK_REASONING_MODEL=gemini-4-carbon
 
 COPY agent/requirements.txt /app/agent/requirements.txt
 RUN pip install --no-cache-dir -r /app/agent/requirements.txt

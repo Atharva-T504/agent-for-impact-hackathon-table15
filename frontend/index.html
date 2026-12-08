@@ -152,8 +152,8 @@
       <div class="bg-white rounded-2xl border border-stone-200 max-w-4xl w-full max-h-[85vh] flex flex-col shadow-xl">
         <div class="px-5 py-3.5 border-b border-stone-200 flex items-center justify-between">
           <div>
-            <h2 class="text-sm font-bold text-stone-900">🤖 Live Google ADK Multi-Agent Inspector</h2>
-            <p class="text-xs text-stone-500">Runs real Gemini + ADK InMemoryRunner and displays each agent's output &amp; session.state keys</p>
+            <h2 class="text-sm font-bold text-stone-900">🤖 Live Google ADK Multi-Agent Inspector (Gemini 4 Multi-Model)</h2>
+            <p class="text-xs text-stone-500">Tiered Gemini 4 orchestration: Hydrogen (parallel gatherers) · Neon (coordinator/planner/communicator) · Carbon (auditor/scale checker)</p>
           </div>
           <button id="adk-close" class="px-2.5 py-1 rounded-lg bg-stone-100 hover:bg-stone-200 text-xs font-semibold text-stone-700 cursor-pointer">Close</button>
         </div>
@@ -500,46 +500,6 @@
         fetchProposal();
       }
     });
-    document.getElementById('adk-inspector-btn').addEventListener('click', () => {
-      document.getElementById('adk-modal').classList.remove('hidden');
-    });
-    document.getElementById('adk-close').addEventListener('click', () => {
-      document.getElementById('adk-modal').classList.add('hidden');
-    });
-    document.getElementById('adk-run-btn').addEventListener('click', async () => {
-      const box = document.getElementById('adk-results');
-      const prompt = document.getElementById('adk-prompt').value;
-      box.innerHTML = '<div class="p-3 rounded-lg bg-purple-50 border border-purple-200 text-purple-900">Running 6 ADK agents on Gemini... (takes ~10–20s)</div>';
-      try {
-        const res = await fetch('/api/adk-run', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ prompt })
-        });
-        if (!res.ok) throw new Error(`HTTP ${res.status}`);
-        const data = await res.json();
-        if (data.status === 'error') {
-          box.innerHTML = `<div class="p-3 rounded-lg bg-rose-50 border border-rose-200 text-rose-900"><strong>ADK Error:</strong> ${data.error}</div>`;
-          return;
-        }
-        box.innerHTML = `
-          <div class="p-2.5 rounded-lg bg-emerald-50 border border-emerald-200 text-emerald-900">
-            <strong>session.state keys written:</strong> <code class="font-mono">${(data.session_state_keys || []).join(', ') || 'none'}</code>
-          </div>
-          ${(data.events || []).map(ev => `
-            <div class="p-3 rounded-xl bg-white border border-stone-200 space-y-1.5">
-              <div class="flex items-center justify-between">
-                <span class="font-bold text-purple-800">${ev.author}</span>
-                ${ev.tools && ev.tools.length ? `<span class="text-[11px] font-mono px-2 py-0.5 rounded bg-stone-100 text-stone-700">tools: ${ev.tools.join(', ')}</span>` : ''}
-              </div>
-              <pre class="whitespace-pre-wrap text-stone-700 font-sans leading-relaxed">${ev.text || '(tool call only)'}</pre>
-            </div>
-          `).join('')}
-        `;
-      } catch (err) {
-        box.innerHTML = `<div class="p-3 rounded-lg bg-rose-50 border border-rose-200 text-rose-900">ADK run failed (${err.message}). Make sure you are running via uvicorn / Cloud Run with GOOGLE_GENAI_USE_VERTEXAI=TRUE.</div>`;
-      }
-    });
     document.getElementById('consent-no').addEventListener('click', () => {
       pendingNote = null;
       document.getElementById('consent-box').classList.add('hidden');
@@ -570,7 +530,7 @@
     document.getElementById('adk-run-btn').addEventListener('click', async () => {
       const box = document.getElementById('adk-results');
       const prompt = document.getElementById('adk-prompt').value;
-      box.innerHTML = '<div class="p-3 rounded-lg bg-purple-50 border border-purple-200 text-purple-900">Running 6 ADK agents on Gemini... (takes ~10–20s)</div>';
+      box.innerHTML = '<div class="p-3 rounded-lg bg-purple-50 border border-purple-200 text-purple-900">Running 8 ADK agents on Gemini 4 (Hydrogen · Neon · Carbon)... (takes ~15–25s)</div>';
       try {
         const res = await fetch('/api/adk-run', {
           method: 'POST',
@@ -589,8 +549,11 @@
           </div>
           ${(data.events || []).map(ev => `
             <div class="p-3 rounded-xl bg-white border border-stone-200 space-y-1.5">
-              <div class="flex items-center justify-between">
-                <span class="font-bold text-purple-800">${ev.author}</span>
+              <div class="flex flex-wrap items-center justify-between gap-2">
+                <div class="flex items-center gap-2">
+                  <span class="font-bold text-purple-800">${ev.author}</span>
+                  ${ev.model ? `<span class="text-[10px] font-mono px-2 py-0.5 rounded bg-purple-50 text-purple-800 border border-purple-200">${ev.model}</span>` : ''}
+                </div>
                 ${ev.tools && ev.tools.length ? `<span class="text-[11px] font-mono px-2 py-0.5 rounded bg-stone-100 text-stone-700">tools: ${ev.tools.join(', ')}</span>` : ''}
               </div>
               <pre class="whitespace-pre-wrap text-stone-700 font-sans leading-relaxed">${ev.text || '(tool call only)'}</pre>
