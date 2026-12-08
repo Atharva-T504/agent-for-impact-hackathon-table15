@@ -38,6 +38,10 @@ COOK_TRACT_LABELS = {
     "17031826800": "Ford Heights",
     "17031251800": "Austin",
     "17031140400": "Albany Park",
+    "17031700302": "Burbank / Ashburn",
+    "17031831600": "Belmont Cragin / Elmwood Park",
+    "17031612200": "Back of the Yards / New City",
+    "17031191301": "Belmont Cragin",
 }
 
 
