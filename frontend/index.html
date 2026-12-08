@@ -362,7 +362,7 @@
           </div>
           <div class="space-y-3">
             <div class="p-3 rounded-lg bg-purple-50 border border-purple-200">
-              <h3 class="font-bold text-purple-900 mb-1">Post-Hoc Equity Audit (Auditor Only)</h3>
+              <h3 class="font-bold text-purple-900 mb-1">Post-Hoc Equity Audit (0.80 Four-Fifths Benchmark)</h3>
               <p class="text-purple-950">${rep.equity_audit_result.summary}</p>
             </div>
             <div class="p-3 rounded-lg bg-stone-50 border border-stone-200">
@@ -448,10 +448,10 @@
     }
 
     function offlineAnalyze(text) {
-      if (text.toLowerCase().includes('pilsen')) {
-        return { requires_consent: true, pending_note: { id: 'n1', timestamp: new Date().toISOString(), raw_text: text, target_geo_id: '17031843900', target_name: 'Pilsen', restatement: 'Maria reported low turnout at Pilsen. Deprioritize Pilsen and recalculate?' } };
+      if (text.toLowerCase().includes('pilsen') || text.toLowerCase().includes('turnout')) {
+        return { requires_consent: true, pending_note: { id: 'n1', timestamp: new Date().toISOString(), raw_text: text, target_geo_id: '17031843900', target_name: 'Pilsen', rule_type: 'low_turnout', restatement: 'Low-turnout note for Pilsen: checked pct_limited_english (31.4%) & pct_no_internet (24.8%). Per equity guardrails, we will NOT drop Pilsen—instead pivot to bilingual EN/ES paper flyers & partner churches.' } };
       }
-      return { requires_consent: false, answer: 'Cook County rankings use race-free PLACES + SVI + straight-line upper-bound distances to federally recognized sites.' };
+      return { requires_consent: false, answer: 'Need Score = 0.40 Unmet Care Need + 0.35 Safety-Net Access Gap + 0.25 Mobility Barrier.' };
     }
 
     function offlineOutputs(plan, month, notes) {

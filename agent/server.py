@@ -11,9 +11,10 @@ from fastapi.responses import FileResponse
 from pydantic import BaseModel
 
 from .agent import build_adk_root_agent
+from .bq_client import USE_LIVE_BQ
 from .tools import (
+    apply_field_input,
     generate_three_approved_outputs,
-    parse_field_note_for_consent,
     propose_two_ranked_plans,
 )
 
@@ -50,7 +51,7 @@ class AdkRunRequest(BaseModel):
 
 @app.get("/api/health")
 def health():
-    return {"status": "ok", "county": "Cook, IL (17031)"}
+    return {"status": "ok", "county": "Cook, IL (17031)", "live_bigquery": USE_LIVE_BQ}
 
 
 @app.post("/api/propose")
@@ -63,7 +64,7 @@ def propose(req: ProposeRequest):
 
 @app.post("/api/analyze")
 def analyze(req: AnalyzeRequest):
-    return parse_field_note_for_consent(req.text)
+    return apply_field_input(req.text)
 
 
 @app.post("/api/approve")

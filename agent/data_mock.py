@@ -336,6 +336,20 @@ COOK_DISEASE_WEEKLY = {
     ),
 }
 
+# Trailing weeks from 201-week NSSP HSA series for trend_summary() (mean + 1.5 SD & 2-week slope)
+COOK_DISEASE_WEEKLY_SERIES = [
+    {"week_end": "2026-10-03", "covid_ed_pct": 1.4, "influenza_ed_pct": 1.1, "rsv_ed_pct": 0.9},
+    {"week_end": "2026-10-10", "covid_ed_pct": 1.5, "influenza_ed_pct": 1.2, "rsv_ed_pct": 1.0},
+    {"week_end": "2026-10-17", "covid_ed_pct": 1.5, "influenza_ed_pct": 1.3, "rsv_ed_pct": 1.1},
+    {"week_end": "2026-10-24", "covid_ed_pct": 1.6, "influenza_ed_pct": 1.5, "rsv_ed_pct": 1.2},
+    {"week_end": "2026-10-31", "covid_ed_pct": 1.7, "influenza_ed_pct": 1.7, "rsv_ed_pct": 1.3},
+    {"week_end": "2026-11-07", "covid_ed_pct": 1.8, "influenza_ed_pct": 1.9, "rsv_ed_pct": 1.4},
+    {"week_end": "2026-11-14", "covid_ed_pct": 1.9, "influenza_ed_pct": 2.2, "rsv_ed_pct": 1.5},
+    {"week_end": "2026-11-21", "covid_ed_pct": 1.9, "influenza_ed_pct": 2.5, "rsv_ed_pct": 1.6},
+    {"week_end": "2026-11-28", "covid_ed_pct": 2.0, "influenza_ed_pct": 2.9, "rsv_ed_pct": 1.7},
+    {"week_end": "2026-12-05", "covid_ed_pct": 2.1, "influenza_ed_pct": 3.4, "rsv_ed_pct": 1.9},
+]
+
 # STRICTLY ISOLATED: Only the Auditor Agent may read this table for post-hoc equity auditing.
 COOK_ACS_DEMOGRAPHICS_ISOLATED = {
     "17031843900": {"pct_minority": 83.2, "pct_black": 4.1, "pct_hispanic": 76.4, "pct_low_income_200fpl": 45.2},

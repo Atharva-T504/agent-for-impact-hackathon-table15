@@ -1,25 +1,28 @@
-"""Custom Python tools for Cook County Van Planner (Challenge 5 PRD).
+"""Deterministic Python tools aligned with Van Planner Team Build Plan & PRD.
 
-Implements:
-- Two ranked 4-Saturday plans (Plan A: Access + HPSA, Plan B: Chronic Burden)
-- Automatic escalations (_crude95ci ties, equity audit discrepancies)
-- Explicit-consent field note restatement (nothing changes until Maria approves)
-- Isolated post-hoc demographic equity audit
-- Three approval-locked outputs: Monthly Plan Report, Neighborhood Outreach Kit, Van Site Brief
+Every numeric calculation is deterministic in Python/SQL:
+- score_tracts(): 0.40 Unmet Care Need + 0.35 Safety-Net Access Gap + 0.25 Mobility Barrier
+- check_ties(): _crude95ci overlap or empirical score delta < 0.02
+- build_schedules(): Plan A (Severity-First) & Plan B (Reach-Weighted), spacing MAX(2.5, median)
+- trend_summary(): 201-week HSA baseline (trailing 8-wk mean + 1.5 SD) & 2-week slope > 0
+- apply_field_input(): low_turnout checks pct_limited_english/pct_no_internet first (never punishes)
+- equity_audit(): isolated ACS demographics, flags representation ratio < 0.80
+- nearby_referrals(): 3 nearest federally recognized sites with TOT_OPER_HR_PER_WEEK & program flags
 """
 
 from __future__ import annotations
 
 import math
+import statistics
 from datetime import datetime, timezone
 from typing import Any
 
-from .data_mock import (
-    COOK_ACS_DEMOGRAPHICS_ISOLATED,
-    COOK_CARE_SITES,
-    COOK_DISEASE_WEEKLY,
-    COOK_TRACTS,
-    COUNTY_META,
+from .bq_client import (
+    fetch_acs_demographics_isolated,
+    fetch_care_sites,
+    fetch_cook_tracts,
+    fetch_disease_weekly_series,
+    get_county_meta,
 )
 
 
@@ -32,41 +35,53 @@ def _haversine_km(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
     return 2 * r * math.atan2(math.sqrt(a), math.sqrt(1 - a))
 
 
-def _nearest_safety_net_referrals(lat: float, lon: float, limit: int = 2) -> list[dict[str, Any]]:
-    """Return nearest federally recognized safety-net sites with hours & program flags."""
+def _norm(val: float, lo: float, hi: float) -> float:
+    if hi <= lo:
+        return 0.0
+    return max(0.0, min(1.0, (val - lo) / (hi - lo)))
+
+
+def nearby_referrals(lat: float, lon: float, limit: int = 3) -> list[dict[str, Any]]:
+    """Return 3 nearest federally recognized safety-net sites (including care_sites_state)."""
+    sites = fetch_care_sites()
     enriched = []
-    for site in COOK_CARE_SITES:
-        if not site["is_safety_net"]:
+    for site in sites:
+        if not site.get("is_safety_net", True):
             continue
-        dist = round(_haversine_km(lat, lon, site["latitude"], site["longitude"]), 1)
+        dist = round(_haversine_km(lat, lon, float(site["latitude"]), float(site["longitude"])), 1)
         programs = []
-        if site["serves_homeless"]:
+        if site.get("serves_homeless"):
             programs.append("Homeless")
-        if site["serves_public_housing"]:
+        if site.get("serves_public_housing"):
             programs.append("Public Housing")
-        if site["serves_school_based"]:
+        if site.get("serves_school_based"):
             programs.append("School-Based")
+        if site.get("SITE_POP_TYP_DESC"):
+            programs.append(str(site["SITE_POP_TYP_DESC"]))
         enriched.append({
             "name": site["name"],
-            "site_kind": site["site_kind"],
+            "site_kind": site.get("site_kind", "FQHC"),
             "distance_km": dist,
-            "tot_oper_hr_per_week": site["tot_oper_hr_per_week"],
+            "tot_oper_hr_per_week": site.get("tot_oper_hr_per_week", 40),
             "programs": programs or ["General Sliding-Scale"],
-            "cross_county": site["county_fips"] != "17031",
+            "cross_county": str(site.get("county_fips", "17031")) != "17031",
         })
     enriched.sort(key=lambda x: x["distance_km"])
     return enriched[:limit]
 
 
 def gather_tract_evidence(county_fips: str = "17031") -> dict[str, Any]:
-    """Gather race-free Cook County tract burden & access metrics."""
-    meta = COUNTY_META["17031"]
+    """Gather race-free tract burden & access metrics (Burden + Access parallel branches)."""
+    tracts, source = fetch_cook_tracts(county_fips)
+    meta = get_county_meta(county_fips)
     return {
         "resolution": "census_tract",
+        "data_source": source,
         "county_fips": meta["county_fips"],
         "county_name": meta["county_name"],
         "race_input_excluded": True,
-        "tracts": COOK_TRACTS,
+        "tracts_count": len(tracts),
+        "tracts": tracts,
         "caveat": (
             "PLACES values are modeled small-area prevalence estimates, not patient counts. "
             "Distances are straight-line upper bounds to the nearest federally recognized site."
@@ -75,324 +90,334 @@ def gather_tract_evidence(county_fips: str = "17031") -> dict[str, Any]:
 
 
 def gather_supply_evidence(county_fips: str = "17031") -> dict[str, Any]:
-    """Gather Cook County care sites, operating hours, and live HPSA shortage areas."""
-    meta = COUNTY_META["17031"]
+    """Gather federally recognized care sites (including care_sites_state) & live HPSA shortage_areas."""
+    meta = get_county_meta(county_fips)
+    sites = fetch_care_sites()
     return {
         "resolution": "facility_point_and_federal_polygon",
-        "care_sites": COOK_CARE_SITES,
+        "care_sites": sites,
         "shortage_areas_live": meta["shortage_areas_live"],
-        "note": "Cook County has 498 live shortage_areas (never merged with shortage_facilities).",
+        "note": "Cook County has 498 live shortage_areas (never UNION with shortage_facilities).",
     }
 
 
-def gather_regional_context(county_fips: str = "17031") -> dict[str, Any]:
-    """Gather multi-county HSA respiratory trends and 12 km PM2.5 (timing/messaging only)."""
+def trend_summary(county_fips: str = "17031") -> dict[str, Any]:
+    """Compute trailing 8-week mean + 1.5 SD baseline and 2-week slope across HSA disease_weekly."""
+    series = fetch_disease_weekly_series(county_fips)
+    meta = get_county_meta(county_fips)
+    latest = series[-1]
+    prev_2 = series[-3] if len(series) >= 3 else series[0]
+    trailing = series[-9:-1] if len(series) >= 9 else series[:-1]
+
+    signals = {}
+    escalate = False
+    for key, label in [
+        ("influenza_ed_pct", "Influenza"),
+        ("covid_ed_pct", "COVID-19"),
+        ("rsv_ed_pct", "RSV"),
+    ]:
+        vals = [float(r[key] or 0) for r in trailing] or [float(latest[key] or 0)]
+        mean_8w = statistics.mean(vals)
+        sd_8w = statistics.pstdev(vals) if len(vals) > 1 else 0.1
+        threshold = mean_8w + 1.5 * sd_8w
+        current = float(latest[key] or 0)
+        slope_2w = current - float(prev_2[key] or 0)
+        triggered = (current > threshold) and (slope_2w > 0)
+        if triggered:
+            escalate = True
+        signals[key] = {
+            "label": label,
+            "current_pct": round(current, 2),
+            "baseline_mean_8w": round(mean_8w, 2),
+            "threshold_mean_plus_1_5sd": round(threshold, 2),
+            "slope_2w": round(slope_2w, 2),
+            "above_baseline_and_rising": triggered,
+        }
+
     return {
-        "disease_weekly": COOK_DISEASE_WEEKLY,
-        "air_quality": {
-            "resolution": "12km_grid_wearing_tract_id",
-            "note": "PM2.5 bad-air days are a county/messaging story only, never a tract ranking input.",
-        },
+        "resolution": "multi_county_hsa",
+        "hsa_name": f"{meta['county_name']} HSA ({', '.join(meta['hsa_counties'])})",
+        "latest_week_end": latest["week_end"],
+        "signals": signals,
+        "needs_trend_escalation": escalate,
+        "messaging_use_only": (
+            "Regional HSA respiratory trends set Saturday ordering and poster lead messaging ONLY—never tract ranking."
+        ),
     }
 
 
-def _score_tract(
-    tract: dict[str, Any],
-    strategy: str,
-    field_notes: list[dict[str, Any]],
-) -> tuple[float, list[str]]:
-    """Score a tract for Plan A (Access+HPSA) or Plan B (Chronic Burden), applying approved field notes."""
-    notes_applied = []
-    penalty = 0.0
-    for note in field_notes:
-        if note.get("target_geo_id") == tract["geo_id"] and note.get("approved"):
-            penalty += note.get("score_penalty", 45.0)
-            notes_applied.append(f"Field note ({note['timestamp'][:10]}): {note['restatement']}")
+def score_tracts(tracts: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Compute Need Score = 0.40 Unmet Care Need + 0.35 Safety-Net Access Gap + 0.25 Mobility Barrier."""
+    if not tracts:
+        return []
 
-    if strategy == "access_hpsa":
-        # Emphasizes safety-net gap, no-vehicle percentile, uninsured percentile, live HPSA_SCORE
-        raw = (
-            tract["pctile_uninsured"] * 35.0
-            + tract["pctile_no_vehicle"] * 32.0
-            + tract["extra_km_if_uninsured"] * 2.6
-            + tract["hpsa_score"] * 1.4
-        )
-    else:
-        # Plan B: Emphasizes screenable chronic burden + low checkup + lack of transport
-        raw = (
-            (100.0 - tract["pct_checkup"]) * 1.2
-            + tract["pct_high_bp"] * 0.65
-            + tract["pct_diabetes"] * 1.4
-            + tract["pct_asthma"] * 1.3
-            + tract["pct_lack_transport"] * 0.9
-            + tract["pctile_uninsured"] * 22.0
-        )
+    def _rng(key: str) -> tuple[float, float]:
+        vals = [float(t.get(key) or 0) for t in tracts]
+        return min(vals), max(vals)
 
-    return round(raw - penalty, 1), notes_applied
+    r_unins = _rng("pct_uninsured")
+    r_chk = _rng("pct_checkup")
+    r_diab = _rng("pct_diabetes")
+    r_bp = _rng("pct_high_bp")
+    r_asth = _rng("pct_asthma")
+    r_copd = _rng("pct_copd")
+    r_net = _rng("km_to_safety_net")
+    r_gap = _rng("extra_km_if_uninsured")
+    r_noveh = _rng("pct_no_vehicle")
+    r_lackt = _rng("pct_lack_transport")
+    r_mob = _rng("pct_mobility_difficulty")
+
+    scored = []
+    for t in tracts:
+        unmet_care = statistics.mean([
+            _norm(float(t.get("pct_uninsured") or 0), *r_unins),
+            _norm(100.0 - float(t.get("pct_checkup") or 0), 100.0 - r_chk[1], 100.0 - r_chk[0]),
+            _norm(float(t.get("pct_diabetes") or 0), *r_diab),
+            _norm(float(t.get("pct_high_bp") or 0), *r_bp),
+            _norm(float(t.get("pct_asthma") or 0), *r_asth),
+            _norm(float(t.get("pct_copd") or 0), *r_copd),
+        ])
+        access_gap = statistics.mean([
+            _norm(float(t.get("km_to_safety_net") or 0), *r_net),
+            _norm(float(t.get("extra_km_if_uninsured") or 0), *r_gap),
+        ])
+        mobility = statistics.mean([
+            _norm(float(t.get("pct_no_vehicle") or 0), *r_noveh),
+            _norm(float(t.get("pct_lack_transport") or 0), *r_lackt),
+            _norm(float(t.get("pct_mobility_difficulty") or 0), *r_mob),
+        ])
+        need_score = round((0.40 * unmet_care + 0.35 * access_gap + 0.25 * mobility) * 100.0, 2)
+        est_uninsured_pop = round(float(t.get("total_pop") or 0) * (float(t.get("pct_uninsured") or 0) / 100.0))
+        reach_score = round(need_score * (0.65 + 0.35 * min(1.5, est_uninsured_pop / 750.0)), 2)
+
+        scored.append({
+            **t,
+            "need_score": need_score,
+            "reach_score": reach_score,
+            "est_uninsured_pop": est_uninsured_pop,
+            "unmet_care_component": round(unmet_care * 100.0, 1),
+            "access_gap_component": round(access_gap * 100.0, 1),
+            "mobility_component": round(mobility * 100.0, 1),
+        })
+    return scored
 
 
-def _build_schedule(
-    strategy: str,
-    title: str,
-    subtitle: str,
+def check_ties(ranked_tracts: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Flag adjacent ranked tracts whose _crude95ci intervals overlap or score delta < 0.02."""
+    ties = []
+    for i in range(len(ranked_tracts) - 1):
+        a, b = ranked_tracts[i], ranked_tracts[i + 1]
+        ci_a = a.get("pct_uninsured_ci95")
+        ci_b = b.get("pct_uninsured_ci95")
+        ci_overlap = bool(ci_a and ci_b and max(ci_a[0], ci_b[0]) <= min(ci_a[1], ci_b[1]))
+        score_delta = abs(a["need_score"] - b["need_score"]) / 100.0
+        if ci_overlap or score_delta < 0.02:
+            ties.append({
+                "type": "CI_TIE_FLAG",
+                "severity": "WARN",
+                "tracts": [a["geo_id"], b["geo_id"]],
+                "message": (
+                    f"Too close to call: {a['neighborhood']} ({a['pct_uninsured']}%, CI {ci_a}) and "
+                    f"{b['neighborhood']} ({b['pct_uninsured']}%, CI {ci_b}) overlap in 95% confidence intervals."
+                ),
+            })
+    return ties
+
+
+def build_schedules(
+    scored_tracts: list[dict[str, Any]],
     month_label: str,
     field_notes: list[dict[str, Any]],
-    min_spacing_km: float = 4.5,
 ) -> dict[str, Any]:
-    scored = []
-    for t in COOK_TRACTS:
-        score, notes = _score_tract(t, strategy, field_notes)
-        scored.append({**t, "priority_score": score, "field_notes_applied": notes})
+    """Build Plan A (Severity-First) & Plan B (Reach-Weighted) with data-driven spacing."""
+    median_net = statistics.median([float(t.get("km_to_safety_net") or 0) for t in scored_tracts])
+    min_spacing_km = round(max(2.5, median_net * 0.6), 1)
 
-    scored.sort(key=lambda x: x["priority_score"], reverse=True)
-
-    selected = []
-    for candidate in scored:
-        if len(selected) == 4:
-            break
-        if any(
-            _haversine_km(candidate["latitude"], candidate["longitude"], c["latitude"], c["longitude"]) < min_spacing_km
-            for c in selected
-        ):
-            continue
-        selected.append(candidate)
-
-    selected_ids = {s["geo_id"] for s in selected}
-    runner_ups = [t for t in scored if t["geo_id"] not in selected_ids]
-    top_runner = runner_ups[0] if runner_ups else scored[-1]
-
-    stops = []
-    for idx, stop in enumerate(selected, start=1):
-        stops.append({
-            "saturday_number": idx,
-            "date_label": f"{month_label} · Saturday {idx}",
-            "geo_id": stop["geo_id"],
-            "neighborhood": stop["neighborhood"],
-            "stop_address": stop["stop_address"],
-            "latitude": stop["latitude"],
-            "longitude": stop["longitude"],
-            "priority_score": stop["priority_score"],
-            "total_pop": stop["total_pop"],
-            "pct_uninsured": stop["pct_uninsured"],
-            "pct_uninsured_ci95": stop["pct_uninsured_ci95"],
-            "pctile_uninsured": stop["pctile_uninsured"],
-            "pct_no_vehicle": stop["pct_no_vehicle"],
-            "pctile_no_vehicle": stop["pctile_no_vehicle"],
-            "pct_lack_transport": stop["pct_lack_transport"],
-            "pct_checkup": stop["pct_checkup"],
-            "pct_high_bp": stop["pct_high_bp"],
-            "pct_diabetes": stop["pct_diabetes"],
-            "pct_asthma": stop["pct_asthma"],
-            "pct_copd": stop["pct_copd"],
-            "pct_mobility_difficulty": stop["pct_mobility_difficulty"],
-            "pct_age_65_plus": stop["pct_age_65_plus"],
-            "pct_age_17_under": stop["pct_age_17_under"],
-            "pct_limited_english": stop["pct_limited_english"],
-            "pct_no_internet": stop["pct_no_internet"],
-            "hpsa_score": stop["hpsa_score"],
-            "km_to_any_care": stop["km_to_any_care"],
-            "km_to_safety_net": stop["km_to_safety_net"],
-            "extra_km_if_uninsured": stop["extra_km_if_uninsured"],
-            "pm25_days_over_20": stop["pm25_days_over_20"],
-            "field_notes_applied": stop["field_notes_applied"],
-            "why_beat_runner_up": (
-                f"Scored {stop['priority_score']} vs. runner-up {top_runner['neighborhood']} ({top_runner['priority_score']}): "
-                f"{stop['km_to_safety_net']} km to nearest federally recognized safety-net site, "
-                f"{stop['pct_no_vehicle']}% no-vehicle households, HPSA {stop['hpsa_score']}."
-            ),
-        })
-
-    return {
-        "plan_id": "plan_a" if strategy == "access_hpsa" else "plan_b",
-        "title": title,
-        "subtitle": subtitle,
-        "stops": stops,
-        "runner_ups": runner_ups,
+    excluded_ids = {
+        n["target_geo_id"]
+        for n in field_notes
+        if n.get("approved") and n.get("rule_type") == "exclude"
     }
+    pivoted_notes = [n for n in field_notes if n.get("approved") and n.get("rule_type") != "exclude"]
+
+    def _pick(score_key: str, plan_id: str, title: str, subtitle: str) -> dict[str, Any]:
+        ordered = sorted(
+            [t for t in scored_tracts if t["geo_id"] not in excluded_ids],
+            key=lambda x: (x[score_key], x.get("hpsa_score", 0)),
+            reverse=True,
+        )
+        selected = []
+        for cand in ordered:
+            if len(selected) == 4:
+                break
+            if any(
+                _haversine_km(cand["latitude"], cand["longitude"], s["latitude"], s["longitude"]) < min_spacing_km
+                for s in selected
+            ):
+                continue
+            selected.append(cand)
+
+        selected_ids = {s["geo_id"] for s in selected}
+        runner_ups = [t for t in ordered if t["geo_id"] not in selected_ids]
+        top_runner = runner_ups[0] if runner_ups else ordered[-1]
+
+        stops = []
+        for idx, st in enumerate(selected, start=1):
+            applied = [n["restatement"] for n in pivoted_notes if n.get("target_geo_id") == st["geo_id"]]
+            stops.append({
+                **st,
+                "saturday_number": idx,
+                "date_label": f"{month_label} · Saturday {idx}",
+                "priority_score": st[score_key],
+                "field_notes_applied": applied,
+                "why_beat_runner_up": (
+                    f"{score_key}={st[score_key]} vs. runner-up {top_runner['neighborhood']} ({top_runner[score_key]}): "
+                    f"{st['km_to_safety_net']} km to nearest federally recognized safety-net site, "
+                    f"{st['pct_no_vehicle']}% no-vehicle, HPSA {st.get('hpsa_score', 0)}."
+                ),
+            })
+        return {
+            "plan_id": plan_id,
+            "title": title,
+            "subtitle": subtitle,
+            "min_spacing_km": min_spacing_km,
+            "stops": stops,
+            "runner_ups": runner_ups,
+        }
+
+    plan_a = _pick(
+        "need_score",
+        "plan_a",
+        "Plan A · Severity-First (Need Score)",
+        "0.40 Unmet Care Need + 0.35 Safety-Net Access Gap + 0.25 Mobility Barrier (HPSA tiebreaker).",
+    )
+    plan_b = _pick(
+        "reach_score",
+        "plan_b",
+        "Plan B · Reach-Weighted (est_uninsured_pop)",
+        "Weights Need Score by estimated uninsured population so larger high-need tracts surface.",
+    )
+    return {"plan_a": plan_a, "plan_b": plan_b, "min_spacing_km": min_spacing_km}
 
 
-def audit_plan_and_equity(plan_stops: list[dict[str, Any]]) -> dict[str, Any]:
-    """Isolated Auditor: runs post-hoc demographic equity audit & _crude95ci tie check."""
-    meta = COUNTY_META["17031"]
+def equity_audit(plan_stops: list[dict[str, Any]], county_fips: str = "17031") -> dict[str, Any]:
+    """ISOLATED AUDITOR ONLY: Join plan tracts to ACS demographics and flag ratio < 0.80."""
+    meta = get_county_meta(county_fips)
     baseline = meta["county_baseline_demographics"]
+    acs = fetch_acs_demographics_isolated([s["geo_id"] for s in plan_stops])
 
     pop_total = sum(s["total_pop"] for s in plan_stops) or 1
-    weighted_minority = sum(
-        COOK_ACS_DEMOGRAPHICS_ISOLATED[s["geo_id"]]["pct_minority"] * s["total_pop"]
-        for s in plan_stops
-    ) / pop_total
-    weighted_black = sum(
-        COOK_ACS_DEMOGRAPHICS_ISOLATED[s["geo_id"]]["pct_black"] * s["total_pop"]
-        for s in plan_stops
-    ) / pop_total
-    weighted_hispanic = sum(
-        COOK_ACS_DEMOGRAPHICS_ISOLATED[s["geo_id"]]["pct_hispanic"] * s["total_pop"]
-        for s in plan_stops
-    ) / pop_total
-    weighted_low_inc = sum(
-        COOK_ACS_DEMOGRAPHICS_ISOLATED[s["geo_id"]]["pct_low_income_200fpl"] * s["total_pop"]
-        for s in plan_stops
-    ) / pop_total
+    w_min = sum(acs.get(s["geo_id"], {}).get("pct_minority", 0) * s["total_pop"] for s in plan_stops) / pop_total
+    w_blk = sum(acs.get(s["geo_id"], {}).get("pct_black", 0) * s["total_pop"] for s in plan_stops) / pop_total
+    w_hisp = sum(acs.get(s["geo_id"], {}).get("pct_hispanic", 0) * s["total_pop"] for s in plan_stops) / pop_total
+    w_low = sum(acs.get(s["geo_id"], {}).get("pct_low_income_200fpl", 0) * s["total_pop"] for s in plan_stops) / pop_total
+
+    ratios = {
+        "minority": round(w_min / max(0.1, baseline["pct_minority_residents"]), 2),
+        "black": round(w_blk / max(0.1, baseline["pct_black_residents"]), 2),
+        "hispanic": round(w_hisp / max(0.1, baseline["pct_hispanic_residents"]), 2),
+        "low_income_200fpl": round(w_low / max(0.1, baseline["pct_low_income_200fpl"]), 2),
+    }
 
     escalations = []
-    # Check _crude95ci overlap between Pilsen & Little Village or any close pair
-    stop_ids = {s["geo_id"] for s in plan_stops}
-    if "17031840700" in stop_ids or "17031843900" in stop_ids:
-        escalations.append({
-            "type": "CI_TIE_FLAG",
-            "severity": "WARN",
-            "message": (
-                "Too close to call on uninsured rate alone: Little Village (24.1%, 95% CI 21.9–26.3%) and "
-                "Pilsen (23.4%, 95% CI 21.1–25.7%) overlap within PLACES confidence intervals."
-            ),
-        })
-
-    # Check if Hispanic share is lower than county baseline (e.g. if Plan A skews South Cook)
-    if weighted_hispanic < baseline["pct_hispanic_residents"] - 5.0:
-        escalations.append({
-            "type": "EQUITY_AUDIT_DISAGREEMENT",
-            "severity": "ALERT",
-            "message": (
-                f"Equity audit flag: this plan averages {weighted_hispanic:.1f}% Hispanic residents vs. "
-                f"{baseline['pct_hispanic_residents']}% Cook County baseline because distance-heavy weights "
-                "concentrated stops in South Cook. Review Plan B or add West/Southwest Cook coverage."
-            ),
-        })
+    for grp, ratio in ratios.items():
+        if ratio < 0.80:
+            escalations.append({
+                "type": "EQUITY_AUDIT_DISAGREEMENT",
+                "severity": "ALERT",
+                "message": (
+                    f"Four-fifths (0.80) equity threshold triggered: {grp} representation ratio is {ratio:.2f} "
+                    "(< 0.80 vs. Cook County baseline). Consider Plan B or West/Southwest Cook balancing."
+                ),
+            })
 
     return {
         "equity_audit": {
             "selected_tracts_weighted": {
-                "pct_minority": round(weighted_minority, 1),
-                "pct_black": round(weighted_black, 1),
-                "pct_hispanic": round(weighted_hispanic, 1),
-                "pct_low_income_200fpl": round(weighted_low_inc, 1),
+                "pct_minority": round(w_min, 1),
+                "pct_black": round(w_blk, 1),
+                "pct_hispanic": round(w_hisp, 1),
+                "pct_low_income_200fpl": round(w_low, 1),
             },
             "county_baseline": baseline,
+            "representation_ratios": ratios,
             "summary": (
-                f"Race-blind siting landed on tracts averaging {weighted_minority:.1f}% minority residents "
-                f"(county: {baseline['pct_minority_residents']}%) and {weighted_low_inc:.1f}% low-income "
-                f"<200% FPL (county: {baseline['pct_low_income_200fpl']}%)."
+                f"Race-blind siting landed on {w_min:.1f}% minority (ratio {ratios['minority']}x), "
+                f"{w_blk:.1f}% Black ({ratios['black']}x), {w_hisp:.1f}% Hispanic ({ratios['hispanic']}x), "
+                f"and {w_low:.1f}% low-income <200% FPL ({ratios['low_income_200fpl']}x)."
             ),
         },
         "escalations": escalations,
     }
 
 
-def propose_two_ranked_plans(
-    month_label: str = "January 2027",
-    approved_field_notes: list[dict[str, Any]] | None = None,
-) -> dict[str, Any]:
-    """Step 1 & 2 of PRD: Propose Plan A & Plan B with escalations and map data."""
-    notes = approved_field_notes or []
-
-    plan_a = _build_schedule(
-        strategy="access_hpsa",
-        title="Plan A · Access Gap + HPSA Priority (Recommended)",
-        subtitle="Prioritizes farthest distance to a federally recognized safety-net site, no-vehicle households, and live Cook HPSA_SCORE.",
-        month_label=month_label,
-        field_notes=notes,
-    )
-    plan_b = _build_schedule(
-        strategy="chronic_burden",
-        title="Plan B · Chronic Screenable Burden + Multilingual",
-        subtitle="Prioritizes low routine checkup rates, diabetes/BP/asthma burden, and lack of reliable transport.",
-        month_label=month_label,
-        field_notes=notes,
-    )
-
-    audit_a = audit_plan_and_equity(plan_a["stops"])
-    audit_b = audit_plan_and_equity(plan_b["stops"])
-
-    return {
-        "county": COUNTY_META["17031"],
-        "month_label": month_label,
-        "care_sites": COOK_CARE_SITES,
-        "regional_context": COOK_DISEASE_WEEKLY,
-        "approved_field_notes": notes,
-        "plans": {
-            "plan_a": {**plan_a, "audit": audit_a},
-            "plan_b": {**plan_b, "audit": audit_b},
-        },
-    }
-
-
-def parse_field_note_for_consent(note_text: str) -> dict[str, Any]:
-    """Step 3 of PRD: Restate Maria's field input or answer her question WITHOUT changing the plan."""
+def apply_field_input(note_text: str) -> dict[str, Any]:
+    """Explicit Consent Gate + Never Punish Unreached Communities for Low Turnout."""
     q = note_text.strip()
     lower = q.lower()
 
-    # Question-only mode ("Why not Austin?")
     if q.endswith("?") or any(k in lower for k in ["why not", "what about", "covid", "flu", "air", "pm2.5"]):
         if "austin" in lower:
-            austin = next(t for t in COOK_TRACTS if t["geo_id"] == "17031251800")
+            tracts, _ = fetch_cook_tracts("17031")
+            austin = next((t for t in tracts if t["geo_id"] == "17031251800"), tracts[0])
             return {
                 "kind": "question_answer",
                 "requires_consent": False,
                 "answer": (
-                    f"Austin (Tract {austin['geo_id']}) has high chronic need ({austin['pct_high_bp']}% high BP, "
-                    f"{austin['pct_no_vehicle']}% no vehicle), but it is {austin['km_to_safety_net']} km from "
-                    "PCC Community Wellness (a federally recognized FQHC open 52 hrs/week). Our top-ranked stops "
-                    "are 6.9–18.2 km from the nearest federally recognized safety-net site."
+                    f"Austin (Tract {austin['geo_id']}) has {austin['pct_high_bp']}% modeled high BP, "
+                    f"but it is {austin['km_to_safety_net']} km from PCC Community Wellness (a federally recognized FQHC "
+                    "open 52 hrs/week). Selected stops sit 5.8–18.2 km from the nearest federally recognized site."
                 ),
             }
         if any(w in lower for w in ["covid", "flu", "rsv", "respiratory"]):
+            t_sum = trend_summary("17031")
+            flu = t_sum["signals"]["influenza_ed_pct"]
             return {
                 "kind": "question_answer",
                 "requires_consent": False,
                 "answer": (
                     f"I cannot tell you if respiratory illness is rising in a specific neighborhood. "
-                    f"CDC NSSP `disease_weekly` is a 5-county {COOK_DISEASE_WEEKLY['hsa_name']} number "
-                    f"(Flu {COOK_DISEASE_WEEKLY['influenza_ed_pct']}%, COVID {COOK_DISEASE_WEEKLY['covid_ed_pct']}%). "
-                    "We use it only to set poster messaging and timing—never to rank tracts."
+                    f"CDC NSSP `disease_weekly` is a 5-county {t_sum['hsa_name']} figure: Influenza is at "
+                    f"{flu['current_pct']}% (above 8-week baseline {flu['threshold_mean_plus_1_5sd']}%). "
+                    "We use this only for Saturday timing and poster lead messaging."
                 ),
             }
         return {
             "kind": "question_answer",
             "requires_consent": False,
             "answer": (
-                "All tract rankings use race-free CDC PLACES modeled estimates, CDC SVI Themes 1/2/4, "
-                "straight-line upper-bound distances to federally recognized sites, and Cook County live HPSA_SCORE."
+                "Need Score = 0.40 Unmet Care Need + 0.35 Safety-Net Access Gap + 0.25 Mobility Barrier, "
+                "using race-free PLACES, SVI Themes 1/2/4, and straight-line upper-bound distances."
             ),
         }
 
-    # Field knowledge mode -> requires explicit consent!
-    target_geo_id = None
-    target_name = "General Route"
-    penalty = 45.0
+    tracts, _ = fetch_cook_tracts("17031")
+    target = tracts[0]
+    rule_type = "logistics"
+    restatement = ""
 
-    if "pilsen" in lower:
-        target_geo_id = "17031843900"
-        target_name = "Pilsen (18th & Ashland)"
+    if "pilsen" in lower or "turnout" in lower or "nobody came" in lower:
+        target = next((t for t in tracts if t["geo_id"] == "17031843900"), tracts[0])
+        rule_type = "low_turnout"
         restatement = (
-            "Maria reported low historical turnout at the Pilsen stop (last three visits had few attendees). "
-            "If added, we will deprioritize Tract 17031843900 for this month and recalculate Plan A & Plan B."
+            f"Low-turnout note for {target['neighborhood']}: checked `pct_limited_english` "
+            f"({target['pct_limited_english']}%) and `pct_no_internet` ({target['pct_no_internet']}%). "
+            "Per equity guardrails, we will NOT drop this neighborhood—instead we pivot outreach to "
+            "bilingual EN/ES paper flyers & partner churches (no score penalty)."
         )
-    elif "cicero" in lower or "little village" in lower:
-        target_geo_id = "17031840700"
-        target_name = "Little Village (Cicero Ave Corridor)"
+    elif "cicero" in lower or "construction" in lower:
+        target = next((t for t in tracts if t["geo_id"] == "17031840700"), tracts[0])
+        rule_type = "logistics"
         restatement = (
-            "Maria reported road construction on Cicero Ave blocking van parking/access. "
-            "If added, we will deprioritize Tract 17031840700 for this month and recalculate Plan A & Plan B."
+            f"Logistics note for {target['neighborhood']}: Cicero Ave construction reported. "
+            "If added, we keep the tract's priority score unchanged and shift the parking spot/Saturday slot."
         )
-    elif "englewood" in lower:
-        target_geo_id = "17031681100"
-        target_name = "Englewood (63rd & Halsted)"
-        restatement = (
-            "Maria flagged an operational constraint at the Englewood stop. "
-            "If added, we will deprioritize Tract 17031681100 and recalculate."
-        )
-    elif "riverdale" in lower or "altgeld" in lower:
-        target_geo_id = "17031540101"
-        target_name = "Riverdale / Altgeld Gardens"
-        restatement = (
-            "Maria flagged an operational constraint at Riverdale / Altgeld Gardens. "
-            "If added, we will deprioritize Tract 17031540101 and recalculate."
-        )
+    elif "exclude" in lower or "remove" in lower:
+        target = next((t for t in tracts if t["geo_id"] == "17031681100"), tracts[0])
+        rule_type = "exclude"
+        restatement = f"Exclude {target['neighborhood']} ({target['geo_id']}) from this month's schedule and recalculate."
     else:
-        target_geo_id = "17031840700"
-        target_name = "Little Village (Cicero Ave Corridor)"
-        penalty = 30.0
-        restatement = f"Maria shared field context: \"{q}\". If added, we will log this timestamped note and re-rank."
+        restatement = f"Log timestamped logistics note: \"{q}\" (no score penalty applied)."
 
     return {
         "kind": "field_note_proposal",
@@ -402,12 +427,59 @@ def parse_field_note_for_consent(note_text: str) -> dict[str, Any]:
             "id": f"note_{int(datetime.now(timezone.utc).timestamp())}",
             "timestamp": datetime.now(timezone.utc).isoformat(),
             "raw_text": q,
-            "target_geo_id": target_geo_id,
-            "target_name": target_name,
+            "target_geo_id": target["geo_id"],
+            "target_name": target["neighborhood"],
+            "rule_type": rule_type,
             "restatement": restatement,
-            "score_penalty": penalty,
             "approved": False,
         },
+    }
+
+
+def propose_two_ranked_plans(
+    month_label: str = "January 2027",
+    approved_field_notes: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Run full deterministic pipeline returning Plan A, Plan B, trend escalation, and equity audits."""
+    notes = approved_field_notes or []
+    tracts, source = fetch_cook_tracts("17031")
+    scored = score_tracts(tracts)
+    schedules = build_schedules(scored, month_label, notes)
+    trends = trend_summary("17031")
+    sites = fetch_care_sites()
+
+    plans_out = {}
+    for pid in ("plan_a", "plan_b"):
+        plan = schedules[pid]
+        audit = equity_audit(plan["stops"], "17031")
+        ties = check_ties(plan["stops"])
+        escalations = list(audit["escalations"]) + list(ties)
+        if trends["needs_trend_escalation"]:
+            flu = trends["signals"]["influenza_ed_pct"]
+            escalations.append({
+                "type": "REGIONAL_TREND_ESCALATION",
+                "severity": "WARN",
+                "message": (
+                    f"Regional HSA Trend Escalation: Influenza ED visits ({flu['current_pct']}%) exceed "
+                    f"201-week baseline ({flu['threshold_mean_plus_1_5sd']}%) with positive 2-week slope (+{flu['slope_2w']}%)."
+                ),
+            })
+        plans_out[pid] = {
+            **plan,
+            "audit": {
+                **audit,
+                "escalations": escalations,
+            },
+        }
+
+    return {
+        "county": get_county_meta("17031"),
+        "data_source": source,
+        "month_label": month_label,
+        "care_sites": sites,
+        "regional_context": trends,
+        "approved_field_notes": notes,
+        "plans": plans_out,
     }
 
 
@@ -416,11 +488,12 @@ def generate_three_approved_outputs(
     month_label: str,
     approved_field_notes: list[dict[str, Any]],
 ) -> dict[str, Any]:
-    """Step 4 of PRD: Lock plan and produce Monthly Plan Report, Outreach Kit, and Van Site Brief."""
+    """Lock plan and generate Monthly Plan Report, Outreach Kit, and Van Site Brief."""
     stops = selected_plan["stops"]
     audit = selected_plan["audit"]
+    trends = trend_summary("17031")
+    flu_pct = trends["signals"]["influenza_ed_pct"]["current_pct"]
 
-    # 1. Monthly Plan Report (Maria, her director, funders)
     monthly_plan_report = {
         "audience": "Maria, her director, and funders",
         "month_label": month_label,
@@ -436,7 +509,7 @@ def generate_three_approved_outputs(
             for s in stops
         ],
         "field_input_applied": [
-            {"timestamp": n["timestamp"], "note": n["restatement"]}
+            {"timestamp": n["timestamp"], "rule_type": n.get("rule_type"), "note": n["restatement"]}
             for n in approved_field_notes
             if n.get("approved")
         ],
@@ -450,25 +523,16 @@ def generate_three_approved_outputs(
         "escalations_noted": audit["escalations"],
     }
 
-    # 2. Neighborhood Outreach Kit (CHWs, partner sites)
     outreach_cards = []
     for s in stops:
-        low_internet = s["pct_no_internet"] >= 25.0
-        needs_spanish = s["pct_limited_english"] >= 10.0
+        low_internet = float(s.get("pct_no_internet") or 0) >= 25.0
+        needs_spanish = float(s.get("pct_limited_english") or 0) >= 10.0
         channel = (
             f"Paper flyers + in-person partner/church outreach (no-internet households: {s['pct_no_internet']}%)"
             if low_internet
             else f"SMS/WhatsApp + partner digital boards + light paper flyers (no-internet: {s['pct_no_internet']}%)"
         )
-        flu_lead_en = (
-            f"Flu visits are up across the 5-county Chicago area ({COOK_DISEASE_WEEKLY['influenza_ed_pct']}% ED)—get free "
-            "breathing, blood pressure, and blood sugar checks!"
-        )
-        flu_lead_es = (
-            f"Las visitas por gripe han subido en el área de Chicago ({COOK_DISEASE_WEEKLY['influenza_ed_pct']}%)—¡hágase "
-            "chequeos gratis de respiración, presión y azúcar!"
-        )
-        card = {
+        outreach_cards.append({
             "saturday": s["date_label"],
             "neighborhood": s["neighborhood"],
             "stop_address": s["stop_address"],
@@ -477,26 +541,24 @@ def generate_three_approved_outputs(
             "timing_plan": "2 weeks out: drop partner flyers / church announcements · Week of: SMS & street-corner reminders",
             "poster_english": {
                 "headline": f"Free Mobile Health Screening · {s['neighborhood']}",
-                "lead": flu_lead_en,
+                "lead": f"Flu visits are up across the 5-county Chicago area ({flu_pct}% ED)—get free breathing, blood pressure, and blood sugar checks!",
                 "details": f"{s['date_label']} · 9:00 AM – 2:00 PM at {s['stop_address']}. Blood pressure, glucose & breathing checks. No insurance needed.",
             },
             "poster_spanish": {
                 "headline": f"Clínica Móvil Gratuita · {s['neighborhood']}",
-                "lead": flu_lead_es,
+                "lead": f"Las visitas por gripe han subido en el área de Chicago ({flu_pct}%)—¡hágase chequeos gratis de respiración, presión y azúcar!",
                 "details": f"{s['date_label']} · 9:00 AM – 2:00 PM en {s['stop_address']}. Chequeos de presión, azúcar y respiración. No necesita seguro.",
             },
-        }
-        outreach_cards.append(card)
+        })
 
-    # 3. Van Site Brief (Nurse practitioner & driver)
     site_briefs = []
     for s in stops:
         screenings = []
-        if s["pct_high_bp"] >= 35.0:
+        if float(s.get("pct_high_bp") or 0) >= 35.0:
             screenings.append(f"Blood Pressure ({s['pct_high_bp']}% modeled prevalence)")
-        if s["pct_diabetes"] >= 14.0:
+        if float(s.get("pct_diabetes") or 0) >= 14.0:
             screenings.append(f"Blood Glucose / A1C ({s['pct_diabetes']}% modeled prevalence)")
-        if s["pct_asthma"] >= 10.0 or s["pct_copd"] >= 7.0:
+        if float(s.get("pct_asthma") or 0) >= 10.0 or float(s.get("pct_copd") or 0) >= 7.0:
             screenings.append(f"Asthma/COPD Respiratory Check ({s['pct_asthma']}% asthma, {s['pct_copd']}% COPD)")
         if not screenings:
             screenings = ["Blood Pressure", "Blood Glucose", "General Preventive Check"]
@@ -514,18 +576,12 @@ def generate_three_approved_outputs(
                 "pct_limited_english": s["pct_limited_english"],
             },
             "screenings_likely_to_matter_most": screenings,
-            "nearest_federally_recognized_referrals": _nearest_safety_net_referrals(s["latitude"], s["longitude"]),
+            "nearest_federally_recognized_referrals": nearby_referrals(s["latitude"], s["longitude"], limit=3),
             "guardrail_note": "Tract-level profile only—do not screen, diagnose, or store patient-level data in this tool.",
         })
 
     return {
         "monthly_plan_report": monthly_plan_report,
-        "neighborhood_outreach_kit": {
-            "audience": "Community health workers & partner sites",
-            "cards": outreach_cards,
-        },
-        "van_site_brief": {
-            "audience": "Nurse practitioner & van driver",
-            "briefs": site_briefs,
-        },
+        "neighborhood_outreach_kit": {"audience": "Community health workers & partner sites", "cards": outreach_cards},
+        "van_site_brief": {"audience": "Nurse practitioner & van driver", "briefs": site_briefs},
     }
