@@ -1,4 +1,4 @@
-# MCP Toolbox for Databases configuration for Van Planner (Cook County, IL - 17031)
+# MCP Toolbox for Databases configuration for NextStop (Cook County, IL - 17031)
 # Consumed as a Google-managed MCP server; all SQL is fixed and parameterized.
 
 sources:

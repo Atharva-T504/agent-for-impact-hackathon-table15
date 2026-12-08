@@ -1,1 +1,1 @@
-"""Van Planner Web UI package."""
+"""NextStop Web UI package."""

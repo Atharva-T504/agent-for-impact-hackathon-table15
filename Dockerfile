@@ -1,4 +1,4 @@
-# Van Planner: web app (FastAPI + ADK agents) for Cloud Run.
+# NextStop: web app (FastAPI + ADK agents) for Cloud Run.
 #
 #   gcloud run deploy van-planner --source . --region us-central1 \
 #     --set-env-vars GOOGLE_CLOUD_PROJECT=<project>,GOOGLE_GENAI_USE_VERTEXAI=TRUE,COUNTY_FIPS=17031

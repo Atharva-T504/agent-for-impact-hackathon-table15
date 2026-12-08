@@ -1,4 +1,4 @@
-"""Van Planner ADK multi-agent orchestration.
+"""NextStop ADK multi-agent orchestration.
 
 Architecture:
 - Root Coordinator (LlmAgent): negotiates with Maria, triggers month planning,
@@ -533,9 +533,9 @@ def _build_mcp_tools() -> list[Any]:
 root_agent = LlmAgent(
     name="van_planner_coordinator",
     model=SETTINGS.balanced_model,
-    description="Coordinator for Cook County Mobile Screening Van Planner.",
+    description="Coordinator for Cook County Mobile Screening NextStop.",
     instruction="""
-You are Van Planner, helping Maria (Cook County community health outreach lead) plan 4 Saturday mobile screening stops for a month.
+You are NextStop, helping Maria (Cook County community health outreach lead) plan 4 Saturday mobile screening stops for a month.
 
 Strict Rules:
 1. NEVER do arithmetic or invent numbers. Always call `plan_month(month=...)` (e.g. `month="2027-01"`) and cite tool outputs. You may also use MCP Toolbox SQL tools (`get_care_sites`, `get_tract_burden`, `get_exposure_summary`, etc.) to answer Maria's ad-hoc follow-up questions about specific clinics or neighborhoods.

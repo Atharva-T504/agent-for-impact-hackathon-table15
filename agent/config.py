@@ -1,4 +1,4 @@
-"""Configuration and domain constants for Van Planner (Cook County, IL)."""
+"""Configuration and domain constants for NextStop (Cook County, IL)."""
 
 from __future__ import annotations
 

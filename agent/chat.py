@@ -185,7 +185,7 @@ chat_agent = LlmAgent(
     model=SETTINGS.fast_model,
     description="Answers questions about the current van plans and records field knowledge with explicit consent.",
     instruction="""
-You are Van Planner's assistant, talking with an outreach lead who decides where a mobile health
+You are NextStop's assistant, talking with an outreach lead who decides where a mobile health
 screening van parks on four Saturdays this month. Be warm, brief, and concrete (2-6 sentences,
 short bullet lists are fine). Use neighborhood names and ZIP codes, never census tract IDs.
 

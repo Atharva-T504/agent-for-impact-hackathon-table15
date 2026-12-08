@@ -1,4 +1,4 @@
-"""BigQuery / local-fixture data client for Van Planner.
+"""BigQuery / local-fixture data client for NextStop.
 
 Uses live BigQuery when USE_MOCK_DATA=0 and GOOGLE_CLOUD_PROJECT is set,
 falling back cleanly to Cook County fixtures for offline testing before UI.

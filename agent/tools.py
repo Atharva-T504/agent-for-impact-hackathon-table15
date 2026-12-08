@@ -1,4 +1,4 @@
-"""Deterministic Python & SQL tools for Van Planner.
+"""Deterministic Python & SQL tools for NextStop.
 
 Ground rule: Python & SQL compute every number. Gemini explains, judges, and writes.
 """

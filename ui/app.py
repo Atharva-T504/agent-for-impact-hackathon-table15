@@ -1,4 +1,4 @@
-"""Lean FastAPI backend for Van Planner (Cook County, IL).
+"""Lean FastAPI backend for NextStop (Cook County, IL).
 
 Run from repo root:
     python3 -m ui.app
@@ -33,7 +33,7 @@ from .budget import budget_csv, compute_budget, depot_from_tracts  # noqa: E402
 from .funding import funding_report  # noqa: E402
 from .materials import poster_pages, posters, selection_analysis, site_briefs  # noqa: E402
 
-app = FastAPI(title="Van Planner — Cook County Mobile Screening")
+app = FastAPI(title="NextStop — Cook County Mobile Screening")
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],

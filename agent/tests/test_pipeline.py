@@ -1,4 +1,4 @@
-"""Offline & pre-UI test suite for Van Planner tools and ADK Workflow."""
+"""Offline & pre-UI test suite for NextStop tools and ADK Workflow."""
 
 from __future__ import annotations
 
