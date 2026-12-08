@@ -497,7 +497,10 @@
         approvedFieldNotes.push(pendingNote);
         pendingNote = null;
         document.getElementById('consent-box').classList.add('hidden');
-        document.getElementById('adk-inspector-btn').addEventListener('click', () => {
+        fetchProposal();
+      }
+    });
+    document.getElementById('adk-inspector-btn').addEventListener('click', () => {
       document.getElementById('adk-modal').classList.remove('hidden');
     });
     document.getElementById('adk-close').addEventListener('click', () => {
@@ -535,10 +538,6 @@
         `;
       } catch (err) {
         box.innerHTML = `<div class="p-3 rounded-lg bg-rose-50 border border-rose-200 text-rose-900">ADK run failed (${err.message}). Make sure you are running via uvicorn / Cloud Run with GOOGLE_GENAI_USE_VERTEXAI=TRUE.</div>`;
-      }
-    });
-
-    fetchProposal();
       }
     });
     document.getElementById('consent-no').addEventListener('click', () => {
