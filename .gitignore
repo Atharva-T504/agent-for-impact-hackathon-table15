@@ -1,24 +1,15 @@
 # Python
 __pycache__/
 *.py[cod]
+*.egg-info/
 .venv/
 venv/
-env/
-*.egg-info/
 
-# Notebooks
-.ipynb_checkpoints/
-
-# Credentials - never commit these
-*.json.key
-service-account*.json
-credentials.json
+# Secrets & local env
 .env
+agent/.env
 
-# OS
+# OS / IDE
 .DS_Store
-Thumbs.db
-
-# Local data
-*.parquet
-*.csv.gz
+.vscode/
+.idea/
