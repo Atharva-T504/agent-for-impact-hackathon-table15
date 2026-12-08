@@ -11,8 +11,9 @@ What this script builds on top of the 8 base tables from c5_01_load_explore.ipyn
   2. `a4i_health.planner_siting_tracts` + view `a4i_health.v_planner_siting` (PLANNER-SAFE)
      Zero racial/ethnic columns. Enriches `burden_tracts` + `tract_access` with:
        - Cross-county-border safety-net distance (`care_sites_state`) & border mirage flag
-       - Nearest safety-net clinic name & weekly operating hours (`TOT_OPER_HR_PER_WEEK`)
+       - Nearest safety-net clinic name, weekly operating hours (`TOT_OPER_HR_PER_WEEK`), & 5km supply depth
        - Pre-flipped `pct_missed_checkup` (100 - pct_checkup, so higher = worse)
+       - Carless x distance interaction (`carless_access_burden`), `uninsured_pop_est`, & PM2.5 tail days
        - Communication flags (`pct_limited_english`, `pct_no_internet`)
        - Defensible 0-100 `van_need_score` (40% Unmet Care, 35% Access Gap, 25% Mobility)
        - Explicit spatial resolution & provenance tags on every row
@@ -242,7 +243,7 @@ def build_planner_siting_table(bq: bigquery.Client, project: str, dataset: str) 
     sql = f"""
     CREATE OR REPLACE TABLE `{T}.planner_siting_tracts`
     OPTIONS(
-      description="PLANNER-SAFE tract siting table. Zero race/ethnicity columns. Combines CDC PLACES 2025, SVI Themes 1/2/4, in-county & statewide safety-net clinic distances, operating hours, and composite van_need_score."
+      description="PLANNER-SAFE tract siting table. Zero race/ethnicity columns. Combines CDC PLACES 2025, SVI Themes 1/2/4, in-county & statewide safety-net clinic distances, 5km supply depth, HPSA_SCORE, carless x distance interaction, and composite van_need_score."
     ) AS
     WITH tracts AS (
       SELECT
@@ -261,6 +262,7 @@ def build_planner_siting_table(bq: bigquery.Client, project: str, dataset: str) 
         b.pct_uninsured_all_ages,
         b.uninsured_gap,
         b.pctile_uninsured,
+        ROUND(b.total_pop * (COALESCE(b.pct_uninsured, 0) / 100.0), 0) AS uninsured_pop_est,
         -- Preventive care: flip checkup direction so higher = worse unmet preventive need
         b.pct_checkup,
         ROUND(100.0 - b.pct_checkup, 1) AS pct_missed_checkup,
@@ -285,8 +287,12 @@ def build_planner_siting_table(bq: bigquery.Client, project: str, dataset: str) 
         b.pct_group_quarters,
         b.svi_socioeconomic,
         b.svi_household,
-        b.svi_housing_transport
+        b.svi_housing_transport,
+        -- Air quality tail exceedance days ONLY (never mean_pm; 12 km grid)
+        COALESCE(e.days_over_20, 0) AS days_over_20,
+        COALESCE(e.days_over_25, 0) AS days_over_25
       FROM `{T}.burden_tracts` b
+      LEFT JOIN `{T}.exposure_tracts` e USING (geo_id)
       WHERE b.longitude IS NOT NULL AND b.latitude IS NOT NULL
     ),
     in_county_sn AS (
@@ -308,20 +314,6 @@ def build_planner_siting_table(bq: bigquery.Client, project: str, dataset: str) 
       WHERE s.site_kind IN ('FQHC', 'Health Center site')
       GROUP BY t.geo_id
     ),
-    in_county_hrsa_hrs AS (
-      SELECT
-        t.geo_id,
-        ARRAY_AGG(
-          SAFE_CAST(s.TOT_OPER_HR_PER_WEEK AS FLOAT64)
-          ORDER BY ST_DISTANCE(t.pt, ST_GEOGPOINT(s.longitude, s.latitude)) ASC
-          LIMIT 1
-        )[OFFSET(0)] AS nearest_hrsa_hours_wk
-      FROM tracts t
-      CROSS JOIN `{T}.care_sites_state` s
-      WHERE s.site_kind = 'Health Center site'
-        AND SAFE_CAST(s.TOT_OPER_HR_PER_WEEK AS FLOAT64) IS NOT NULL
-      GROUP BY t.geo_id
-    ),
     statewide_sn AS (
       SELECT
         t.geo_id,
@@ -329,6 +321,7 @@ def build_planner_siting_table(bq: bigquery.Client, project: str, dataset: str) 
           STRUCT(
             s.FACILITY_NM AS name,
             s.CMS_PROVIDER_CITY AS city,
+            SAFE_CAST(s.TOT_OPER_HR_PER_WEEK AS FLOAT64) AS hours_wk,
             ROUND(ST_DISTANCE(t.pt, ST_GEOGPOINT(s.longitude, s.latitude)) / 1000.0, 2) AS km
           )
           ORDER BY ST_DISTANCE(t.pt, ST_GEOGPOINT(s.longitude, s.latitude)) ASC
@@ -337,6 +330,18 @@ def build_planner_siting_table(bq: bigquery.Client, project: str, dataset: str) 
       FROM tracts t
       CROSS JOIN `{T}.care_sites_state` s
       WHERE s.site_kind IN ('FQHC', 'Health Center site')
+      GROUP BY t.geo_id
+    ),
+    supply_5km AS (
+      -- Safety-net clinic density & total weekly operating hours within 5 km (border-aware)
+      SELECT
+        t.geo_id,
+        COUNT(s.FACILITY_NM) AS safety_net_sites_5km,
+        COALESCE(SUM(SAFE_CAST(s.TOT_OPER_HR_PER_WEEK AS FLOAT64)), 0) AS safety_net_hours_5km
+      FROM tracts t
+      LEFT JOIN `{T}.care_sites_state` s
+        ON s.site_kind IN ('FQHC', 'Health Center site')
+       AND ST_DISTANCE(t.pt, ST_GEOGPOINT(s.longitude, s.latitude)) <= 5000
       GROUP BY t.geo_id
     ),
     hpsa_tract AS (
@@ -366,7 +371,15 @@ def build_planner_siting_table(bq: bigquery.Client, project: str, dataset: str) 
         ic.nearest_in_county.name AS nearest_in_county_safety_net_name,
         sw.nearest_statewide.name AS nearest_statewide_safety_net_name,
         sw.nearest_statewide.city AS nearest_statewide_safety_net_city,
-        COALESCE(ic.nearest_in_county.hours_wk, hrs.nearest_hrsa_hours_wk) AS nearest_safety_net_hours_wk,
+        -- Use the matched nearest clinic's own hours (avoid attaching a different clinic's hours)
+        COALESCE(sw.nearest_statewide.hours_wk, ic.nearest_in_county.hours_wk) AS nearest_safety_net_hours_wk,
+        sup.safety_net_sites_5km,
+        sup.safety_net_hours_5km,
+        -- Multiplicative interaction: carless households x statewide safety-net distance
+        ROUND(
+          COALESCE(sw.nearest_statewide.km, a.km_to_safety_net) * (t.pct_no_vehicle / 100.0),
+          3
+        ) AS carless_access_burden,
         h.hpsa_score,
         ROUND(COALESCE(h.hpsa_score / 25.0, 0.0), 3) AS hpsa_score_norm,
         (h.hpsa_score IS NOT NULL) AS is_hpsa_designated,
@@ -375,36 +388,54 @@ def build_planner_siting_table(bq: bigquery.Client, project: str, dataset: str) 
           ELSE 'No active federal HPSA designation (absence of designation is NOT proof of adequate care)'
         END AS hpsa_status_note,
         hf.has_live_hpsa,
-        -- Percentile ranks across residential tracts (0 to 100)
-        ROUND(100.0 * PERCENT_RANK() OVER (ORDER BY COALESCE(t.pct_uninsured_18_64, 0)), 1) AS pr_uninsured,
-        ROUND(100.0 * PERCENT_RANK() OVER (ORDER BY COALESCE(t.pct_missed_checkup, 0)), 1) AS pr_missed_checkup,
+        -- Null-safe percentile ranks across residential tracts (0 to 100; NULL stays NULL)
+        IF(t.pct_uninsured_18_64 IS NULL, NULL,
+           ROUND(100.0 * PERCENT_RANK() OVER (PARTITION BY IF(t.pct_uninsured_18_64 IS NULL, 0, 1) ORDER BY t.pct_uninsured_18_64), 1)) AS pr_uninsured,
+        IF(t.pct_missed_checkup IS NULL, NULL,
+           ROUND(100.0 * PERCENT_RANK() OVER (PARTITION BY IF(t.pct_missed_checkup IS NULL, 0, 1) ORDER BY t.pct_missed_checkup), 1)) AS pr_missed_checkup,
         ROUND(50.0 * (
-          PERCENT_RANK() OVER (ORDER BY COALESCE(t.pct_diabetes, 0)) +
-          PERCENT_RANK() OVER (ORDER BY COALESCE(t.pct_high_bp, 0))
+          COALESCE(IF(t.pct_diabetes IS NULL, NULL, PERCENT_RANK() OVER (PARTITION BY IF(t.pct_diabetes IS NULL, 0, 1) ORDER BY t.pct_diabetes)), 0) +
+          COALESCE(IF(t.pct_high_bp IS NULL, NULL, PERCENT_RANK() OVER (PARTITION BY IF(t.pct_high_bp IS NULL, 0, 1) ORDER BY t.pct_high_bp)), 0)
         ), 1) AS pr_chronic_screenable,
         ROUND(50.0 * (
-          PERCENT_RANK() OVER (ORDER BY COALESCE(t.pct_asthma, 0)) +
-          PERCENT_RANK() OVER (ORDER BY COALESCE(t.pct_copd, 0))
+          COALESCE(IF(t.pct_asthma IS NULL, NULL, PERCENT_RANK() OVER (PARTITION BY IF(t.pct_asthma IS NULL, 0, 1) ORDER BY t.pct_asthma)), 0) +
+          COALESCE(IF(t.pct_copd IS NULL, NULL, PERCENT_RANK() OVER (PARTITION BY IF(t.pct_copd IS NULL, 0, 1) ORDER BY t.pct_copd)), 0)
         ), 1) AS pr_respiratory,
         ROUND(100.0 * PERCENT_RANK() OVER (ORDER BY COALESCE(sw.nearest_statewide.km, a.km_to_safety_net, 0)), 1) AS pr_safety_net_dist_statewide,
         ROUND(100.0 * PERCENT_RANK() OVER (ORDER BY COALESCE(a.km_to_safety_net, 0)), 1) AS pr_safety_net_dist_incounty,
         ROUND(100.0 * PERCENT_RANK() OVER (ORDER BY COALESCE(a.extra_km_if_uninsured, 0)), 1) AS pr_safety_net_gap,
-        ROUND(100.0 * PERCENT_RANK() OVER (ORDER BY COALESCE(t.pct_no_vehicle, 0)), 1) AS pr_no_vehicle,
-        ROUND(100.0 * PERCENT_RANK() OVER (ORDER BY COALESCE(t.pct_lack_transport, t.pct_no_vehicle, 0)), 1) AS pr_lack_transport,
-        ROUND(100.0 * PERCENT_RANK() OVER (ORDER BY COALESCE(t.pct_mobility_difficulty, 0)), 1) AS pr_mobility
+        IF(t.pct_no_vehicle IS NULL, NULL,
+           ROUND(100.0 * PERCENT_RANK() OVER (PARTITION BY IF(t.pct_no_vehicle IS NULL, 0, 1) ORDER BY t.pct_no_vehicle), 1)) AS pr_no_vehicle,
+        IF(t.pct_lack_transport IS NULL, NULL,
+           ROUND(100.0 * PERCENT_RANK() OVER (PARTITION BY IF(t.pct_lack_transport IS NULL, 0, 1) ORDER BY t.pct_lack_transport), 1)) AS pr_lack_transport,
+        IF(t.pct_mobility_difficulty IS NULL, NULL,
+           ROUND(100.0 * PERCENT_RANK() OVER (PARTITION BY IF(t.pct_mobility_difficulty IS NULL, 0, 1) ORDER BY t.pct_mobility_difficulty), 1)) AS pr_mobility
       FROM tracts t
       LEFT JOIN `{T}.tract_access` a USING (geo_id)
       LEFT JOIN in_county_sn ic USING (geo_id)
-      LEFT JOIN in_county_hrsa_hrs hrs USING (geo_id)
       LEFT JOIN statewide_sn sw USING (geo_id)
+      LEFT JOIN supply_5km sup USING (geo_id)
       LEFT JOIN hpsa_tract h USING (geo_id)
       CROSS JOIN hpsa_county_flag hf
+    ),
+    with_interaction AS (
+      SELECT
+        j.*,
+        IF(j.carless_access_burden IS NULL, NULL,
+           ROUND(100.0 * PERCENT_RANK() OVER (PARTITION BY IF(j.carless_access_burden IS NULL, 0, 1) ORDER BY j.carless_access_burden), 1)) AS pr_carless_access
+      FROM joined j
     ),
     scored AS (
       SELECT
         j.*,
         -- Pillar 1 (40%): Unmet Clinical & Insurance Need
-        ROUND(0.35 * pr_uninsured + 0.25 * pr_missed_checkup + 0.25 * pr_chronic_screenable + 0.15 * pr_respiratory, 1) AS unmet_care_score,
+        ROUND(
+          0.35 * COALESCE(pr_uninsured, 0) +
+          0.25 * COALESCE(pr_missed_checkup, 0) +
+          0.25 * COALESCE(pr_chronic_screenable, 0) +
+          0.15 * COALESCE(pr_respiratory, 0),
+          1
+        ) AS unmet_care_score,
         -- Pillar 2 (35%): Safety-Net Distance Gap + HPSA_SCORE/25 when shortage_areas has live rows
         CASE
           WHEN j.has_live_hpsa THEN ROUND(0.55 * pr_safety_net_dist_statewide + 0.25 * pr_safety_net_gap + 0.20 * (j.hpsa_score_norm * 100.0), 1)
@@ -412,9 +443,13 @@ def build_planner_siting_table(bq: bigquery.Client, project: str, dataset: str) 
         END AS access_gap_score,
         -- Naive in-county access score (kept so Auditor can detect county-border distortion!)
         ROUND(0.70 * pr_safety_net_dist_incounty + 0.30 * pr_safety_net_gap, 1) AS naive_incounty_access_score,
-        -- Pillar 3 (25%): Mobility & Transit Friction
-        ROUND(0.45 * pr_no_vehicle + 0.35 * pr_lack_transport + 0.20 * pr_mobility, 1) AS mobility_barrier_score
-      FROM joined j
+        -- Pillar 3 (25%): Mobility & Transit Friction (includes carless x distance; never double-counts no_vehicle when lack_transport is NULL)
+        CASE
+          WHEN pr_lack_transport IS NOT NULL
+            THEN ROUND(0.35 * COALESCE(pr_carless_access, 0) + 0.30 * COALESCE(pr_no_vehicle, 0) + 0.20 * pr_lack_transport + 0.15 * COALESCE(pr_mobility, 0), 1)
+          ELSE ROUND(0.45 * COALESCE(pr_carless_access, 0) + 0.35 * COALESCE(pr_no_vehicle, 0) + 0.20 * COALESCE(pr_mobility, 0), 1)
+        END AS mobility_barrier_score
+      FROM with_interaction j
     )
     SELECT
       s.*,
@@ -545,6 +580,13 @@ def build_county_context_table(bq: bigquery.Client, project: str, dataset: str, 
       rl.ed_trends_influenza,
       rl.percent_visits_rsv,
       rl.ed_trends_rsv,
+      CASE
+        WHEN rl.percent_visits_covid IS NULL
+         AND rl.percent_visits_influenza IS NULL
+         AND rl.percent_visits_rsv IS NULL
+        THEN 'DATA_UNAVAILABLE'
+        ELSE 'AVAILABLE'
+      END AS disease_data_status,
       CONCAT(
         'REGIONAL ONLY (Health Service Area: ',
         COALESCE(rl.health_service_area_name, 'unknown'),
@@ -631,7 +673,7 @@ def validate_and_preview(bq: bigquery.Client, project: str, dataset: str) -> Non
     print(top.to_string(index=False))
 
     # 4. Preview tools.py end-to-end (Draft 1 naive vs Audit vs Draft 2 spaced)
-    repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__))) if "__file__" in globals() else os.getcwd()
     if repo_root not in sys.path:
         sys.path.insert(0, repo_root)
     try:
@@ -671,7 +713,7 @@ def main() -> None:
     parser.add_argument("--county-fips", default="13121", help="5-digit county FIPS (default: 13121 Fulton GA)")
     parser.add_argument("--dataset", default="a4i_health", help="BigQuery dataset (default: a4i_health)")
     parser.add_argument("--location", default="US", help="BigQuery location (default: US)")
-    args = parser.parse_args()
+    args, _ = parser.parse_known_args()
 
     county_fips = str(args.county_fips).strip().zfill(5)
     project = resolve_project()
