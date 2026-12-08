@@ -10,6 +10,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from pydantic import BaseModel
 
+from .agent import build_adk_root_agent
 from .tools import (
     generate_three_approved_outputs,
     parse_field_note_for_consent,
@@ -41,6 +42,10 @@ class ApproveRequest(BaseModel):
     month_label: str = "January 2027"
     plan_id: str = "plan_a"
     approved_field_notes: list[dict[str, Any]] = []
+
+
+class AdkRunRequest(BaseModel):
+    prompt: str = "Propose two ranked plans for January 2027 in Cook County."
 
 
 @app.get("/api/health")
@@ -76,6 +81,56 @@ def approve(req: ApproveRequest):
     return {
         "approved_plan": selected_plan,
         "outputs": outputs,
+    }
+
+
+@app.post("/api/adk-run")
+async def run_live_adk(req: AdkRunRequest):
+    """Execute the real Google ADK multi-agent pipeline and return per-agent events + session.state."""
+    from google.adk.runners import InMemoryRunner
+    from google.genai import types
+
+    adk_agent = build_adk_root_agent()
+    runner = InMemoryRunner(agent=adk_agent, app_name="van_planner_adk")
+    session = await runner.session_service.create_session(
+        app_name="van_planner_adk",
+        user_id="maria_outreach",
+    )
+
+    content = types.Content(role="user", parts=[types.Part(text=req.prompt)])
+    events_out: list[dict[str, Any]] = []
+
+    async for event in runner.run_async(
+        user_id="maria_outreach",
+        session_id=session.id,
+        new_message=content,
+    ):
+        parts_text = []
+        tool_calls = []
+        if event.content and event.content.parts:
+            for p in event.content.parts:
+                if getattr(p, "text", None):
+                    parts_text.append(p.text)
+                if getattr(p, "function_call", None):
+                    tool_calls.append(p.function_call.name)
+        if parts_text or tool_calls:
+            events_out.append({
+                "author": event.author,
+                "tools": tool_calls,
+                "text": "\n".join(parts_text),
+            })
+
+    updated_session = await runner.session_service.get_session(
+        app_name="van_planner_adk",
+        user_id="maria_outreach",
+        session_id=session.id,
+    )
+    state_keys = list((updated_session.state or {}).keys()) if updated_session else []
+
+    return {
+        "status": "ok",
+        "events": events_out,
+        "session_state_keys": state_keys,
     }
 
 

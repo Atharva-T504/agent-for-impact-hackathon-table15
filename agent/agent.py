@@ -27,7 +27,7 @@ from .tools import (
     propose_two_ranked_plans,
 )
 
-MODEL_NAME = os.getenv("ADK_MODEL", "gemini-3.6-flash")
+MODEL_NAME = os.getenv("ADK_MODEL", "gemini-2.5-flash")
 
 
 def build_adk_root_agent():
